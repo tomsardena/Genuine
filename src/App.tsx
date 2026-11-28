@@ -20,13 +20,21 @@ import { GalleryPage } from './pages/GalleryPage';
 import { TermsPage } from './pages/TermsPage';
 import { PrivacyPage } from './pages/PrivacyPage';
 import { NotFoundPage } from './pages/NotFoundPage';
-import { getTourBySlug } from './data/tours';
+import { AdminPage } from './pages/AdminPage';
+import { ToursProvider, useTours } from './context/ToursContext';
+import { SiteSettingsProvider } from './context/SiteSettingsContext';
 
 function AppContent() {
   const { currentPath } = useRouter();
+  const { getTourBySlug } = useTours();
 
   // Normalize path by stripping trailing slashes and decoding
   const cleanPath = decodeURIComponent(currentPath).replace(/\/+$/, '') || '/';
+
+  // 0. Admin Dashboard
+  if (cleanPath === '/admin') {
+    return <AdminPage />;
+  }
 
   // 1. Home
   if (cleanPath === '' || cleanPath === '/') {
@@ -338,21 +346,35 @@ function AppContent() {
   return <NotFoundPage />;
 }
 
+function AppShell() {
+  const { currentPath } = useRouter();
+  const cleanPath = decodeURIComponent(currentPath).replace(/\/+$/, '') || '/';
+  const isAdminRoute = cleanPath === '/admin';
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#FAF8F5] dark:bg-[#121110] text-stone-800 dark:text-stone-100 font-sans selection:bg-amber-200 selection:text-amber-900 dark:selection:bg-amber-900/60 dark:selection:text-amber-200 transition-colors duration-200">
+      {!isAdminRoute && <Navbar />}
+      <main className="flex-1">
+        <AppContent />
+      </main>
+      {!isAdminRoute && <Footer />}
+      {!isAdminRoute && <MahmodChatbot />}
+      {!isAdminRoute && <PWAInstallBanner />}
+      <OfflineIndicator />
+    </div>
+  );
+}
+
 export default function App() {
   return (
     <ThemeProvider>
-      <RouterProvider>
-        <div className="min-h-screen flex flex-col bg-[#FAF8F5] dark:bg-[#121110] text-stone-800 dark:text-stone-100 font-sans selection:bg-amber-200 selection:text-amber-900 dark:selection:bg-amber-900/60 dark:selection:text-amber-200 transition-colors duration-200">
-          <Navbar />
-          <main className="flex-1">
-            <AppContent />
-          </main>
-          <Footer />
-          <MahmodChatbot />
-          <PWAInstallBanner />
-          <OfflineIndicator />
-        </div>
-      </RouterProvider>
+      <SiteSettingsProvider>
+        <ToursProvider>
+          <RouterProvider>
+            <AppShell />
+          </RouterProvider>
+        </ToursProvider>
+      </SiteSettingsProvider>
     </ThemeProvider>
   );
 }

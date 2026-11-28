@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
 import { Link, useRouter } from '../utils/router';
 import { ChevronRight, Home, ArrowLeft } from 'lucide-react';
-import { getTourBySlug } from '../data/tours';
+import { getTourBySlug, type TourItem } from '../data/tours';
+import { useTours } from '../context/ToursContext';
 import { DESTINATIONS_DATA } from '../data/destinations';
 
 export interface BreadcrumbItem {
@@ -117,9 +118,9 @@ export function getCategoryRouteForTour(category: string): { label: string; href
  */
 export function resolveBreadcrumbsFromPath(
   pathname: string,
-  options: { includeDestination?: boolean } = {}
+  options: { includeDestination?: boolean; findTourBySlug?: (slug: string) => TourItem | undefined } = {}
 ): BreadcrumbItem[] {
-  const { includeDestination = true } = options;
+  const { includeDestination = true, findTourBySlug = getTourBySlug } = options;
   const cleanPath = decodeURIComponent(pathname).split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
 
   // 1. Root Homepage -> no breadcrumbs needed
@@ -146,13 +147,13 @@ export function resolveBreadcrumbsFromPath(
   else if (cleanPath.startsWith('/cruise/')) tourSlug = cleanPath.replace('/cruise/', '');
   else {
     const directSlug = cleanPath.replace(/^\//, '');
-    if (getTourBySlug(directSlug)) {
+    if (findTourBySlug(directSlug)) {
       tourSlug = directSlug;
     }
   }
 
   if (tourSlug) {
-    const tour = getTourBySlug(tourSlug);
+    const tour = findTourBySlug(tourSlug);
     if (tour) {
       const items: BreadcrumbItem[] = [
         { label: 'Tours & Cruises', href: '/tours' }
@@ -302,13 +303,14 @@ export function resolveBreadcrumbsFromPath(
  */
 export function useBreadcrumbs(overrideItems?: BreadcrumbItem[], options?: { includeDestination?: boolean }) {
   const { currentPath } = useRouter();
+  const { getTourBySlug: findTour } = useTours();
 
   const items = useMemo(() => {
     if (overrideItems && overrideItems.length > 0) {
       return overrideItems;
     }
-    return resolveBreadcrumbsFromPath(currentPath, options);
-  }, [overrideItems, currentPath, options?.includeDestination]);
+    return resolveBreadcrumbsFromPath(currentPath, { ...options, findTourBySlug: findTour });
+  }, [overrideItems, currentPath, options?.includeDestination, findTour]);
 
   const parentPage = items.length > 1 ? items[items.length - 2] : items[0] || null;
   const currentPage = items.length > 0 ? items[items.length - 1] : null;
@@ -339,14 +341,15 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
   variant = 'default'
 }) => {
   const { currentPath, navigate } = useRouter();
+  const { getTourBySlug: findTour } = useTours();
 
   // Dynamically derive items if not explicitly provided
   const items = useMemo(() => {
     if (explicitItems && explicitItems.length > 0) {
       return explicitItems;
     }
-    return resolveBreadcrumbsFromPath(currentPath, { includeDestination });
-  }, [explicitItems, currentPath, includeDestination]);
+    return resolveBreadcrumbsFromPath(currentPath, { includeDestination, findTourBySlug: findTour });
+  }, [explicitItems, currentPath, includeDestination, findTour]);
 
   // Do not render breadcrumbs on homepage or if no items exist
   if (!items || items.length === 0) {
@@ -399,12 +402,19 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
       ? 'py-1'
       : 'py-2.5';
 
+  const safeSchemaJson = schemaData
+    ? JSON.stringify(schemaData)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+    : null;
+
   return (
     <>
-      {schemaData && (
+      {safeSchemaJson && (
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(schemaData) }}
+          dangerouslySetInnerHTML={{ __html: safeSchemaJson }}
         />
       )}
 

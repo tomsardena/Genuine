@@ -305,17 +305,37 @@ export const MahmodChatbot: React.FC = () => {
         }
 
         if (match[1] && match[2]) {
-          const href = match[2];
-          parts.push(
-            <Link
-              key={`link-${lIdx}-${match.index}`}
-              to={href}
-              className="text-amber-700 dark:text-amber-400 font-semibold underline hover:text-amber-900 dark:hover:text-amber-300 inline-flex items-center gap-0.5"
-            >
-              <span>{match[1]}</span>
-              <ExternalLink className="w-3 h-3 inline-block shrink-0" />
-            </Link>
-          );
+          const rawHref = match[2].trim();
+          const lowerHref = rawHref.toLowerCase();
+          const isSafeInternal = rawHref.startsWith('/');
+          const isSafeHttps = lowerHref.startsWith('https://');
+          if (isSafeInternal) {
+            parts.push(
+              <Link
+                key={`link-${lIdx}-${match.index}`}
+                to={rawHref}
+                className="text-amber-700 dark:text-amber-400 font-semibold underline hover:text-amber-900 dark:hover:text-amber-300 inline-flex items-center gap-0.5"
+              >
+                <span>{match[1]}</span>
+                <ExternalLink className="w-3 h-3 inline-block shrink-0" />
+              </Link>
+            );
+          } else if (isSafeHttps) {
+            parts.push(
+              <a
+                key={`link-${lIdx}-${match.index}`}
+                href={rawHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-amber-700 dark:text-amber-400 font-semibold underline hover:text-amber-900 dark:hover:text-amber-300 inline-flex items-center gap-0.5"
+              >
+                <span>{match[1]}</span>
+                <ExternalLink className="w-3 h-3 inline-block shrink-0" />
+              </a>
+            );
+          } else {
+            parts.push(match[1]);
+          }
         } else if (match[3]) {
           parts.push(
             <strong key={`bold-${lIdx}-${match.index}`} className="font-semibold text-stone-900 dark:text-stone-100">

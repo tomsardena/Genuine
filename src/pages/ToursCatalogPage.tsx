@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { TOURS_DATA } from '../data/tours';
+import { useTours } from '../context/ToursContext';
 import { TourCard } from '../components/TourCard';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 import { SEOHead } from '../components/SEOHead';
@@ -20,6 +20,7 @@ export const ToursCatalogPage: React.FC<ToursCatalogProps> = ({
   pageTitle = 'All Tours, Nile Cruises & Excursions in Egypt',
   pageDescription = 'Browse all authentic private tours, luxury Nile cruises, Dahabiyas, day trips, vacation packages, and transfers across Egypt curated by Genuine Egypte.'
 }) => {
+  const { tours } = useTours();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>(initialCategory || 'ALL');
   const [selectedDestination, setSelectedDestination] = useState<string>(initialDestination || 'ALL');
@@ -54,7 +55,7 @@ export const ToursCatalogPage: React.FC<ToursCatalogProps> = ({
   ];
 
   const filteredTours = useMemo(() => {
-    let result = [...TOURS_DATA];
+    let result = [...tours];
 
     // Filter by search query
     if (searchQuery.trim()) {
@@ -97,7 +98,7 @@ export const ToursCatalogPage: React.FC<ToursCatalogProps> = ({
     }
 
     return result;
-  }, [searchQuery, selectedCategory, selectedDestination, sortBy]);
+  }, [tours, searchQuery, selectedCategory, selectedDestination, sortBy]);
 
   const handleReset = () => {
     setSearchQuery('');
@@ -192,7 +193,7 @@ export const ToursCatalogPage: React.FC<ToursCatalogProps> = ({
             <Breadcrumbs items={[{ label: 'Our Tours & Excursions' }]} />
             <div className="border-b border-stone-200 dark:border-stone-800 pb-6">
               <span className="text-xs font-semibold text-amber-800 dark:text-amber-400 uppercase tracking-widest font-serif block">
-                Genuine Egypte Catalog ({TOURS_DATA.length} Verified Products)
+                Genuine Egypte Catalog ({tours.length} Verified Products)
               </span>
               <h1 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 dark:text-stone-100 tracking-tight mt-1">
                 {pageTitle}

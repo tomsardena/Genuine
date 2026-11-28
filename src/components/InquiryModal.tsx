@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, MessageCircle, Mail, Copy, Check, Clock, ShieldCheck, MapPin, Send, Loader2, CheckCircle2, Phone } from 'lucide-react';
-import { SITE_SETTINGS, buildWhatsAppInquiryUrl, buildMailtoInquiryUrl } from '../data/siteSettings';
+import { useSiteSettings } from '../context/SiteSettingsContext';
 import { TourItem } from '../data/tours';
 
 interface InquiryModalProps {
@@ -16,6 +16,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
   tour,
   selectedVehicle
 }) => {
+  const { settings, buildWhatsAppUrl, buildMailtoUrl } = useSiteSettings();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
@@ -82,7 +83,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
 
   const handleWhatsApp = (e: React.MouseEvent) => {
     e.preventDefault();
-    const url = buildWhatsAppInquiryUrl({
+    const url = buildWhatsAppUrl({
       tourTitle,
       tourSlug,
       date,
@@ -94,7 +95,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
 
   const handleEmail = (e: React.MouseEvent) => {
     e.preventDefault();
-    const url = buildMailtoInquiryUrl({
+    const url = buildMailtoUrl({
       tourTitle,
       tourSlug,
       date,
@@ -166,7 +167,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
                   Inquiry Dispatched Successfully!
                 </h3>
                 <p className="text-xs text-stone-600 dark:text-stone-300 max-w-sm mx-auto leading-relaxed">
-                  Your booking request has been sent automatically to our email (<strong className="text-amber-800 dark:text-amber-400 font-medium">info@genuineegypte.com</strong>) and our team’s <strong>Telegram dispatch bot</strong>.
+                  Your booking request has been sent automatically to our office (<strong className="text-amber-800 dark:text-amber-400 font-medium">{settings.primaryEmail}</strong>) and our concierge dispatch team.
                 </p>
               </div>
 
@@ -195,7 +196,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
 
               <div className="space-y-2 pt-2">
                 <a
-                  href={buildWhatsAppInquiryUrl({
+                  href={buildWhatsAppUrl({
                     tourTitle,
                     tourSlug,
                     date,
@@ -402,7 +403,7 @@ export const InquiryModal: React.FC<InquiryModalProps> = ({
                 <div className="space-y-0.5 leading-relaxed">
                   <strong className="block text-amber-950 dark:text-amber-200 font-semibold">Direct Egyptologist Response</strong>
                   <p>
-                    Every inquiry is automatically sent to our office email ({SITE_SETTINGS.primaryEmail}) and our Telegram dispatch bot. No prepayment required upfront.
+                    Every inquiry is saved and routed to our office ({settings.primaryEmail}) and concierge dispatch team. No prepayment required upfront.
                   </p>
                 </div>
               </div>

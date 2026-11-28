@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { getTourBySlug, TOURS_DATA, TourItem } from '../data/tours';
+import { type TourItem } from '../data/tours';
+import { useTours } from '../context/ToursContext';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 import { SEOHead } from '../components/SEOHead';
 import { TourCard } from '../components/TourCard';
@@ -33,6 +34,7 @@ interface TourDetailPageProps {
 }
 
 export const TourDetailPage: React.FC<TourDetailPageProps> = ({ slug }) => {
+  const { tours, getTourBySlug } = useTours();
   const tour = getTourBySlug(slug);
   const [selectedImage, setSelectedImage] = useState<string>('');
   const [inquiryModalOpen, setInquiryModalOpen] = useState(false);
@@ -58,7 +60,7 @@ export const TourDetailPage: React.FC<TourDetailPageProps> = ({ slug }) => {
   }
 
   const activeImage = selectedImage || tour.mainImage;
-  const relatedTours = TOURS_DATA.filter(t => tour.relatedSlugs.includes(t.slug) && t.slug !== tour.slug).slice(0, 3);
+  const relatedTours = tours.filter(t => tour.relatedSlugs.includes(t.slug) && t.slug !== tour.slug).slice(0, 3);
 
   // Category breadcrumbs mapping
   let categoryHref = '/tours';

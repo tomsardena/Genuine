@@ -1,10 +1,11 @@
 import React from 'react';
 import { Link } from '../utils/router';
-import { SITE_SETTINGS } from '../data/siteSettings';
+import { useSiteSettings } from '../context/SiteSettingsContext';
 import { FOOTER_SECTIONS } from '../data/navigation';
 import { MapPin, Phone, Mail, MessageCircle, ShieldCheck, ExternalLink } from 'lucide-react';
 
 export const Footer: React.FC = () => {
+  const { settings, whatsappLink } = useSiteSettings();
   return (
     <footer className="bg-[#141210] text-stone-300 border-t border-stone-800 pt-12 sm:pt-16 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] sm:pb-12">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -58,7 +59,7 @@ export const Footer: React.FC = () => {
             <MapPin className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
             <div>
               <strong className="block text-white font-medium">Luxor Headquarters</strong>
-              <span className="text-stone-400">{SITE_SETTINGS.address}, {SITE_SETTINGS.city}, {SITE_SETTINGS.country}</span>
+              <span className="text-stone-400">{settings.address}, {settings.city}, {settings.country}</span>
             </div>
           </div>
 
@@ -66,8 +67,10 @@ export const Footer: React.FC = () => {
             <Phone className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
             <div>
               <strong className="block text-white font-medium">Direct Telephone & WhatsApp</strong>
-              <a href="tel:+201070335551" className="text-stone-400 hover:text-white block py-0.5">+20 1070335551</a>
-              <a href="tel:+201022721263" className="text-stone-400 hover:text-white block py-0.5">+20 1022721263</a>
+              <a href={`tel:${settings.primaryPhone.replace(/\s+/g, '')}`} className="text-stone-400 hover:text-white block py-0.5">{settings.primaryPhone}</a>
+              {settings.secondaryPhone && (
+                <a href={`tel:${settings.secondaryPhone.replace(/\s+/g, '')}`} className="text-stone-400 hover:text-white block py-0.5">{settings.secondaryPhone}</a>
+              )}
             </div>
           </div>
 
@@ -75,8 +78,10 @@ export const Footer: React.FC = () => {
             <Mail className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
             <div>
               <strong className="block text-white font-medium">Inquiry Desk</strong>
-              <a href="mailto:info@genuineegypte.com" className="text-stone-400 hover:text-white block py-0.5">info@genuineegypte.com</a>
-              <a href="mailto:sales@genuineegypte.com" className="text-stone-400 hover:text-white block py-0.5">sales@genuineegypte.com</a>
+              <a href={`mailto:${settings.primaryEmail}`} className="text-stone-400 hover:text-white block py-0.5">{settings.primaryEmail}</a>
+              {settings.salesEmail && (
+                <a href={`mailto:${settings.salesEmail}`} className="text-stone-400 hover:text-white block py-0.5">{settings.salesEmail}</a>
+              )}
             </div>
           </div>
         </div>
@@ -90,7 +95,7 @@ export const Footer: React.FC = () => {
 
           <div className="flex flex-wrap items-center justify-center gap-3 sm:gap-4">
             <a
-              href={SITE_SETTINGS.tripAdvisorUrl}
+              href={settings.tripAdvisorUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 text-[#00AA6C] hover:text-emerald-300 transition-colors font-medium group py-1"
@@ -100,7 +105,7 @@ export const Footer: React.FC = () => {
             </a>
             <span className="text-stone-700">·</span>
             <a
-              href={SITE_SETTINGS.googleReviewsUrl}
+              href={settings.googleReviewsUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 text-blue-400 hover:text-blue-300 transition-colors font-medium group py-1"
@@ -114,7 +119,7 @@ export const Footer: React.FC = () => {
         {/* Bottom Legal & Static Assurance */}
         <div className="pt-6 sm:pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-stone-500 text-center sm:text-left">
           <p>
-            &copy; {new Date().getFullYear()} Genuine Egypte. All rights reserved.
+            &copy; {new Date().getFullYear()} {settings.companyName}. All rights reserved.
           </p>
 
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-5 gap-y-2">
@@ -127,8 +132,11 @@ export const Footer: React.FC = () => {
             <Link to="/faqs" className="hover:text-stone-300 transition-colors py-1">
               Travel FAQs
             </Link>
+            <Link to="/admin" className="hover:text-stone-300 transition-colors py-1">
+              Admin Portal
+            </Link>
             <a
-              href="https://wa.me/201070335551"
+              href={whatsappLink}
               target="_blank"
               rel="noopener noreferrer"
               className="text-emerald-400 hover:text-emerald-300 flex items-center gap-1 transition-colors py-1 font-semibold"

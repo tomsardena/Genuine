@@ -66,8 +66,18 @@ export interface LinkProps extends React.AnchorHTMLAttributes<HTMLAnchorElement>
   onClick?: (e?: React.MouseEvent<HTMLAnchorElement>) => void;
 }
 
+function sanitizeInternalRoute(path: string): string {
+  const trimmed = (path || '').trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('vbscript:')) {
+    return '/';
+  }
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
 export const Link: React.FC<LinkProps> = ({ to, className, children, title, onClick, ...rest }) => {
   const { navigate } = useRouter();
+  const safeTo = sanitizeInternalRoute(to);
 
   const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
     // If command or control key is pressed, let browser handle new tab
@@ -77,11 +87,11 @@ export const Link: React.FC<LinkProps> = ({ to, className, children, title, onCl
       if (e.defaultPrevented) return;
     }
     e.preventDefault();
-    navigate(to);
+    navigate(safeTo);
   };
 
   return (
-    <a href={to} className={className} onClick={handleClick} title={title} {...rest}>
+    <a href={safeTo} className={className} onClick={handleClick} title={title} {...rest}>
       {children}
     </a>
   );

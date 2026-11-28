@@ -1,39 +1,101 @@
 import React, { useState } from 'react';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 import { SEOHead } from '../components/SEOHead';
-import { SITE_SETTINGS, buildWhatsAppInquiryUrl, buildMailtoInquiryUrl } from '../data/siteSettings';
-import { MapPin, Phone, Mail, MessageCircle, Clock, ShieldCheck, Send } from 'lucide-react';
+import { useSiteSettings } from '../context/SiteSettingsContext';
+import {
+  MapPin,
+  Phone,
+  Mail,
+  MessageCircle,
+  Clock,
+  ShieldCheck,
+  Send,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react';
 
 export const ContactPage: React.FC = () => {
+  const { settings, whatsappLink, buildWhatsAppUrl, buildMailtoUrl } = useSiteSettings();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [travelDate, setTravelDate] = useState('');
-  const [travelers, setTravelers] = useState('2');
+  const [travelers, setTravelers] = useState('2 Travelers (Couple)');
   const [message, setMessage] = useState('');
-  const [submitted, setSubmitted] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submittedBookingId, setSubmittedBookingId] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const mailto = buildMailtoInquiryUrl({
+    if (!name.trim()) {
+      setSubmitError('Please enter your full name.');
+      return;
+    }
+    if (!email.trim() && !phone.trim()) {
+      setSubmitError('Please provide an email address or WhatsApp/phone number.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    setSubmitError(null);
+    setSubmittedBookingId(null);
+
+    try {
+      const response = await fetch('/api/inquiries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          tourTitle: 'Custom Egyptian Itinerary Inquiry',
+          date: travelDate || 'Flexible',
+          travelers,
+          notes: message.trim(),
+          source: 'Contact Page Form',
+        }),
+      });
+      const data = await response.json();
+      if (response.ok && data?.success) {
+        setSubmittedBookingId(data.bookingId || `GE-${Date.now().toString(36).toUpperCase()}`);
+        setName('');
+        setEmail('');
+        setPhone('');
+        setTravelDate('');
+        setMessage('');
+      } else {
+        setSubmitError(
+          data?.error || 'Could not submit inquiry right now. Please try WhatsApp or email directly.'
+        );
+      }
+    } catch {
+      setSubmitError('Network error while sending inquiry. Please try WhatsApp or email directly.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleWhatsAppDirect = () => {
+    const url = buildWhatsAppUrl({
+      tourTitle: 'General Travel Inquiry',
+      date: travelDate,
+      travelers,
+      notes: name ? `From: ${name} (${email || phone}). ${message}` : message,
+    });
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleEmailClientFallback = () => {
+    const mailto = buildMailtoUrl({
       tourTitle: 'Custom Egyptian Itinerary Inquiry',
       name,
       date: travelDate,
       travelers,
-      notes: `Email: ${email}\nPhone: ${phone}\nMessage: ${message}`
+      notes: `Email: ${email}\nPhone: ${phone}\nMessage: ${message}`,
     });
-    setSubmitted(true);
     window.location.href = mailto;
-  };
-
-  const handleWhatsAppDirect = () => {
-    const url = buildWhatsAppInquiryUrl({
-      tourTitle: 'General Travel Inquiry',
-      date: travelDate,
-      travelers,
-      notes: name ? `From: ${name} (${email || phone}). ${message}` : message
-    });
-    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
   const contactJsonLd = {
@@ -41,28 +103,28 @@ export const ContactPage: React.FC = () => {
     '@type': 'ContactPage',
     mainEntity: {
       '@type': 'TravelAgency',
-      name: 'Genuine Egypte',
-      telephone: ['+201070335551', '+201022721263'],
-      email: 'info@genuineegypte.com',
+      name: settings.companyName,
+      telephone: [settings.primaryPhone, settings.secondaryPhone].filter(Boolean),
+      email: settings.primaryEmail,
       address: {
         '@type': 'PostalAddress',
-        streetAddress: '44 Khaled Ibn Al Waleed Street',
-        addressLocality: 'Luxor',
-        addressCountry: 'EG'
+        streetAddress: settings.address,
+        addressLocality: settings.city,
+        addressCountry: 'EG',
       },
       geo: {
         '@type': 'GeoCoordinates',
         latitude: 25.6872,
-        longitude: 32.6396
-      }
-    }
+        longitude: 32.6396,
+      },
+    },
   };
 
   return (
     <>
       <SEOHead
-        title="Contact Genuine Egypte – Luxor Office, Telephone & WhatsApp"
-        description="Get in touch with Genuine Egypte in Luxor, Egypt. Contact our team at 44 Khaled Ibn Al Waleed Street, call +20 1070335551, or inquire via WhatsApp."
+        title={`Contact ${settings.companyName} – Luxor Office, Telephone & WhatsApp`}
+        description={`Get in touch with ${settings.companyName} in ${settings.city}, ${settings.country}. Contact our team at ${settings.address}, call ${settings.primaryPhone}, or inquire via WhatsApp.`}
         canonicalPath="/contact"
         jsonLd={contactJsonLd}
       />
@@ -77,10 +139,10 @@ export const ContactPage: React.FC = () => {
               Direct Traveler Assistance
             </span>
             <h1 className="font-serif text-3xl sm:text-5xl font-bold text-stone-900 dark:text-stone-100 tracking-tight">
-              Contact Genuine Egypte
+              Contact {settings.companyName}
             </h1>
             <p className="text-xs sm:text-sm text-stone-600 dark:text-stone-300 max-w-2xl leading-relaxed">
-              Have questions about booking a private Nile cruise, custom temple excursion, or intercity transfer? Speak directly with our licensed team in Luxor.
+              Have questions about booking a private Nile cruise, custom temple excursion, or intercity transfer? Speak directly with our licensed team in {settings.city}.
             </p>
           </div>
 
@@ -94,80 +156,104 @@ export const ContactPage: React.FC = () => {
 
                 <div className="space-y-4 text-xs">
                   <div className="flex items-start gap-3">
-                    <div className="p-2 bg-amber-50 text-amber-800 rounded-md shrink-0 mt-0.5">
+                    <div className="p-2 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-400 rounded-md shrink-0 mt-0.5">
                       <MapPin className="w-4 h-4" />
                     </div>
                     <div>
-                      <strong className="block text-stone-900 font-serif text-sm">Luxor Office</strong>
-                      <span className="text-stone-600 leading-relaxed block mt-0.5">
-                        {SITE_SETTINGS.address}, {SITE_SETTINGS.city}, {SITE_SETTINGS.country}
+                      <strong className="block text-stone-900 dark:text-stone-100 font-serif text-sm">
+                        {settings.city} Office
+                      </strong>
+                      <span className="text-stone-600 dark:text-stone-300 leading-relaxed block mt-0.5">
+                        {settings.address}, {settings.city}, {settings.country}
                       </span>
-                      <span className="text-[11px] text-stone-400 block mt-0.5">
-                        Close to the Nile Corniche & Luxor Temple
+                      <span className="text-[11px] text-stone-400 dark:text-stone-500 block mt-0.5">
+                        Close to the Nile Corniche &amp; Luxor Temple
                       </span>
                     </div>
                   </div>
 
                   <div className="flex items-start gap-3">
-                    <div className="p-2 bg-emerald-50 text-emerald-800 rounded-md shrink-0 mt-0.5">
+                    <div className="p-2 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-400 rounded-md shrink-0 mt-0.5">
                       <Phone className="w-4 h-4" />
                     </div>
                     <div>
-                      <strong className="block text-stone-900 font-serif text-sm">Direct Telephones</strong>
-                      <a href="tel:+201070335551" className="text-stone-700 hover:text-amber-800 block mt-0.5 font-medium">
-                        +20 1070335551 (Primary & WhatsApp)
+                      <strong className="block text-stone-900 dark:text-stone-100 font-serif text-sm">
+                        Direct Telephones
+                      </strong>
+                      <a
+                        href={`tel:${settings.primaryPhone.replace(/\s+/g, '')}`}
+                        className="text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-400 block mt-0.5 font-medium"
+                      >
+                        {settings.primaryPhone} (Primary &amp; WhatsApp)
                       </a>
-                      <a href="tel:+201022721263" className="text-stone-700 hover:text-amber-800 block mt-0.5 font-medium">
-                        +20 1022721263 (Secondary Line)
-                      </a>
+                      {settings.secondaryPhone && (
+                        <a
+                          href={`tel:${settings.secondaryPhone.replace(/\s+/g, '')}`}
+                          className="text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-400 block mt-0.5 font-medium"
+                        >
+                          {settings.secondaryPhone} (Secondary Line)
+                        </a>
+                      )}
                     </div>
                   </div>
 
                   <div className="flex items-start gap-3">
-                    <div className="p-2 bg-stone-100 text-stone-800 rounded-md shrink-0 mt-0.5">
+                    <div className="p-2 bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 rounded-md shrink-0 mt-0.5">
                       <Mail className="w-4 h-4" />
                     </div>
                     <div>
-                      <strong className="block text-stone-900 font-serif text-sm">Email Inquiries</strong>
-                      <a href="mailto:info@genuineegypte.com" className="text-stone-700 hover:text-amber-800 block mt-0.5">
-                        info@genuineegypte.com
+                      <strong className="block text-stone-900 dark:text-stone-100 font-serif text-sm">
+                        Email Inquiries
+                      </strong>
+                      <a
+                        href={`mailto:${settings.primaryEmail}`}
+                        className="text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-400 block mt-0.5"
+                      >
+                        {settings.primaryEmail}
                       </a>
-                      <a href="mailto:sales@genuineegypte.com" className="text-stone-700 hover:text-amber-800 block mt-0.5">
-                        sales@genuineegypte.com
-                      </a>
+                      {settings.salesEmail && (
+                        <a
+                          href={`mailto:${settings.salesEmail}`}
+                          className="text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-400 block mt-0.5"
+                        >
+                          {settings.salesEmail}
+                        </a>
+                      )}
                     </div>
                   </div>
 
                   <div className="flex items-start gap-3">
-                    <div className="p-2 bg-amber-50 text-amber-800 rounded-md shrink-0 mt-0.5">
+                    <div className="p-2 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-400 rounded-md shrink-0 mt-0.5">
                       <Clock className="w-4 h-4" />
                     </div>
                     <div>
-                      <strong className="block text-stone-900 font-serif text-sm">Working Hours</strong>
-                      <span className="text-stone-600 block mt-0.5">
-                        Concierge desk operates 24/7 for travelers currently in Egypt.
+                      <strong className="block text-stone-900 dark:text-stone-100 font-serif text-sm">
+                        Working Hours
+                      </strong>
+                      <span className="text-stone-600 dark:text-stone-300 block mt-0.5">
+                        {settings.workingHours}
                       </span>
                     </div>
                   </div>
                 </div>
 
                 {/* Instant WhatsApp Card */}
-                <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg text-xs space-y-3">
-                  <div className="flex items-center gap-2 text-emerald-950 font-bold font-serif">
-                    <MessageCircle className="w-4 h-4 fill-emerald-600 text-emerald-600" />
+                <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 rounded-lg text-xs space-y-3">
+                  <div className="flex items-center gap-2 text-emerald-950 dark:text-emerald-200 font-bold font-serif">
+                    <MessageCircle className="w-4 h-4 fill-emerald-600 text-emerald-600 dark:fill-emerald-400 dark:text-emerald-400" />
                     <span>Fastest Response via WhatsApp</span>
                   </div>
-                  <p className="text-emerald-900/80 leading-relaxed">
+                  <p className="text-emerald-900/80 dark:text-emerald-200/80 leading-relaxed">
                     Planning a trip or needing an immediate airport transfer? Our operations team answers on WhatsApp within minutes.
                   </p>
                   <a
-                    href={SITE_SETTINGS.whatsappLink}
+                    href={whatsappLink}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center justify-center gap-2 w-full py-2.5 bg-[#25D366] hover:bg-[#20bd5a] text-white rounded-md font-semibold text-xs transition-colors shadow-xs"
                   >
                     <MessageCircle className="w-4 h-4 fill-current" />
-                    <span>Open WhatsApp Chat (+20 1070335551)</span>
+                    <span>Open WhatsApp Chat ({settings.primaryPhone})</span>
                   </a>
                 </div>
               </div>
@@ -175,23 +261,45 @@ export const ContactPage: React.FC = () => {
 
             {/* Inquiry Form (7 cols) */}
             <div className="lg:col-span-7">
-              <div className="bg-white border border-stone-200 rounded-xl p-6 sm:p-8 space-y-6 shadow-xs">
+              <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-6 sm:p-8 space-y-6 shadow-xs">
                 <div className="space-y-1">
-                  <span className="text-xs uppercase tracking-wider text-amber-800 font-semibold font-serif block">
+                  <span className="text-xs uppercase tracking-wider text-amber-800 dark:text-amber-400 font-semibold font-serif block">
                     Direct Traveler Form
                   </span>
-                  <h2 className="font-serif text-2xl font-bold text-stone-900">
+                  <h2 className="font-serif text-2xl font-bold text-stone-900 dark:text-stone-100">
                     Send Us Your Itinerary Request
                   </h2>
-                  <p className="text-xs text-stone-500">
-                    Fill out your travel preferences below. You can send this inquiry directly through your email client or via WhatsApp.
+                  <p className="text-xs text-stone-500 dark:text-stone-400">
+                    Submit your travel preferences directly to our Luxor operations desk—no prepayment required.
                   </p>
                 </div>
+
+                {submitError && (
+                  <div className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{submitError}</span>
+                  </div>
+                )}
+
+                {submittedBookingId && (
+                  <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 rounded-lg text-xs border border-emerald-200 dark:border-emerald-800 flex items-start gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-semibold text-sm">
+                        Inquiry Received — Reference #{submittedBookingId}
+                      </p>
+                      <p className="leading-relaxed">
+                        Our Luxor concierge team has received your request and will reply via email or WhatsApp within 12 hours. For urgent arrangements, message us on WhatsApp or email{' '}
+                        <strong>{settings.primaryEmail}</strong>.
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 <form onSubmit={handleSubmit} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label htmlFor="contact-name" className="block text-xs font-semibold text-stone-700 mb-1">
+                      <label htmlFor="contact-name" className="block text-xs font-semibold text-stone-700 dark:text-stone-300 mb-1">
                         Full Name *
                       </label>
                       <input
@@ -284,10 +392,20 @@ export const ContactPage: React.FC = () => {
                   <div className="pt-2 flex flex-col sm:flex-row gap-3">
                     <button
                       type="submit"
-                      className="flex-1 py-3 px-5 min-h-[44px] bg-stone-900 hover:bg-stone-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white font-medium text-xs sm:text-sm rounded-xl transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-[0.98]"
+                      disabled={isSubmitting}
+                      className="flex-1 py-3 px-5 min-h-[44px] bg-stone-900 hover:bg-stone-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white font-medium text-xs sm:text-sm rounded-xl transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-[0.98] disabled:opacity-60"
                     >
-                      <Send className="w-4 h-4" />
-                      <span>Send via Email Application</span>
+                      {isSubmitting ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Submitting Request...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4" />
+                          <span>Send Inquiry to Concierge</span>
+                        </>
+                      )}
                     </button>
 
                     <button
@@ -296,21 +414,24 @@ export const ContactPage: React.FC = () => {
                       className="py-3 px-5 min-h-[44px] bg-[#25D366] hover:bg-[#20bd5a] text-white font-medium text-xs sm:text-sm rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
                     >
                       <MessageCircle className="w-4 h-4 fill-current" />
-                      <span>Send via WhatsApp</span>
+                      <span>WhatsApp</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleEmailClientFallback}
+                      className="py-3 px-4 min-h-[44px] border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-800 hover:bg-stone-50 dark:hover:bg-stone-700 text-stone-700 dark:text-stone-200 font-medium text-xs rounded-xl transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Mail className="w-4 h-4" />
+                      <span>Email App</span>
                     </button>
                   </div>
                 </form>
 
-                {submitted && (
-                  <div className="p-3 bg-emerald-50 text-emerald-900 rounded-md text-xs border border-emerald-200">
-                    Your inquiry has been formulated and opened in your email client. If your client did not launch, please send directly to <strong>info@genuineegypte.com</strong> or message us on WhatsApp!
-                  </div>
-                )}
-
-                <div className="pt-4 border-t border-stone-100 flex items-start gap-2 text-xs text-stone-500">
-                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="pt-4 border-t border-stone-100 dark:border-stone-800 flex items-start gap-2 text-xs text-stone-500 dark:text-stone-400">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                   <p>
-                    Genuine Egypte is a licensed local Egyptian travel provider. We respect your privacy and never distribute your contact details to third parties.
+                    {settings.companyName} is a licensed local Egyptian travel provider. We respect your privacy and never distribute your contact details to third parties.
                   </p>
                 </div>
               </div>

@@ -1,8 +1,44 @@
+import 'dotenv/config';
 import express from 'express';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import {
+  checkAuthRateLimit,
+  claimFirstRunAdminPassword,
+  clearAuthFailures,
+  getAdminAuthStatus,
+  getClientIp,
+  recordAuthFailure,
+  requireAdminAuth,
+  verifyAdminLogin,
+} from './server/adminAuth.ts';
+import {
+  createStoredTour,
+  deleteStoredTour,
+  getAllStoredTours,
+  getSupabaseStatus,
+  syncAllToursToSupabase,
+  updateStoredTour,
+} from './server/toursStore.ts';
+import {
+  deleteBookingRecord,
+  getAllBookings,
+  getNotificationSettings,
+  saveBookingRecord,
+  saveNotificationSettings,
+  sendEmailNotification,
+  sendTelegramNotification,
+  testTelegramBot,
+  updateBookingStatus,
+  type BookingStatus,
+} from './server/notifications.ts';
+import {
+  getStoredSiteSettings,
+  saveStoredSiteSettings,
+} from './server/siteSettingsStore.ts';
+import { isSupabaseConfigured } from './server/supabaseClient.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -10,7 +46,24 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 
-app.use(express.json());
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (
+    req.path.startsWith('/api/admin') ||
+    req.path.startsWith('/api/bookings') ||
+    req.path.startsWith('/api/notifications')
+  ) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  }
+  next();
+});
+
+app.use(express.json({ limit: '4mb' }));
 
 // Initialize GoogleGenAI client (Server-Side only)
 const apiKey = process.env.GEMINI_API_KEY || '';
@@ -92,28 +145,62 @@ interface TourRecord {
 let rawTours: TourRecord[] = [];
 let toursSummaryText = '';
 
+function rebuildAiSummary(tours: TourRecord[]): void {
+  rawTours = tours;
+  const categorized: Record<string, string[]> = {};
+  rawTours.forEach((t) => {
+    const cat = t.category || 'General';
+    if (!categorized[cat]) categorized[cat] = [];
+    if (categorized[cat].length < 12) {
+      categorized[cat].push(`- "${t.title}" (${t.duration}, destination: ${t.destination}, slug: ${t.slug}): ${t.shortDescription || t.overview.slice(0, 100)}`);
+    }
+  });
+  toursSummaryText = Object.entries(categorized)
+    .map(([cat, list]) => `### Category: ${cat}\n${list.join('\n')}`)
+    .join('\n\n');
+}
+
 try {
   const toursFilePath = path.join(__dirname, 'src', 'data', 'tours.ts');
   if (fs.existsSync(toursFilePath)) {
     const content = fs.readFileSync(toursFilePath, 'utf8');
     const jsonMatch = content.match(/export const TOURS_DATA: TourItem\[\] = (\[[\s\S]*?\]);\n\nexport function getAllTours/);
     if (jsonMatch) {
-      rawTours = JSON.parse(jsonMatch[1]);
-      const categorized: Record<string, string[]> = {};
-      rawTours.forEach((t) => {
-        const cat = t.category || 'General';
-        if (!categorized[cat]) categorized[cat] = [];
-        if (categorized[cat].length < 12) {
-          categorized[cat].push(`- "${t.title}" (${t.duration}, destination: ${t.destination}, slug: ${t.slug}): ${t.shortDescription || t.overview.slice(0, 100)}`);
-        }
-      });
-      toursSummaryText = Object.entries(categorized)
-        .map(([cat, list]) => `### Category: ${cat}\n${list.join('\n')}`)
-        .join('\n\n');
+      rebuildAiSummary(JSON.parse(jsonMatch[1]));
     }
   }
 } catch (e) {
   console.warn('Could not parse tours catalog for AI knowledge base:', e);
+}
+
+// Hydrate AI concierge summary from persisted store (local/Supabase) on startup
+void getAllStoredTours()
+  .then(({ tours }) => {
+    if (Array.isArray(tours) && tours.length > 0) {
+      rebuildAiSummary(tours);
+    }
+  })
+  .catch(() => {
+    // Non-fatal; static catalog already loaded
+  });
+
+// General sliding-window rate limiter for public endpoints (/api/chat, /api/inquiries)
+const publicRateTracker = new Map<string, { count: number; resetAt: number }>();
+function checkPublicRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const entry = publicRateTracker.get(key);
+  if (!entry || now >= entry.resetAt) {
+    publicRateTracker.set(key, { count: 1, resetAt: now + windowMs });
+    if (publicRateTracker.size > 2000) {
+      for (const [k, v] of publicRateTracker.entries()) {
+        if (now >= v.resetAt) publicRateTracker.delete(k);
+      }
+    }
+    return true;
+  }
+  if (entry.count >= maxRequests) return false;
+  entry.count += 1;
+  return true;
 }
 
 // -------------------------------------------------------------
@@ -885,6 +972,13 @@ function generateLocalAdvisorResponse(
 // 4. CHAT API ROUTE WITH MULTI-TURN MEMORY & REAL-TIME RETRIEVAL
 // -------------------------------------------------------------
 app.post('/api/chat', async (req, res) => {
+  const clientIp = getClientIp(req);
+  if (!checkPublicRateLimit(`chat:${clientIp}`, 40, 10 * 60 * 1000)) {
+    return res.status(429).json({
+      error: 'Too many messages sent in a short window. Please wait a few minutes and try again.',
+    });
+  }
+
   try {
     const { message, history } = req.body;
     if (!message || typeof message !== 'string') {
@@ -1041,19 +1135,56 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// In-Memory inquiries registry for proposal flow
-const inquiriesStore: any[] = [];
-let notificationSettings = {
-  notificationEmail: 'info@genuineegypte.com, kemethurghada.ag@gmail.com',
-  telegramBotToken: '',
-  telegramChatId: '',
-  smtpHost: '',
-  smtpUser: ''
-};
+function sanitizeField(val: unknown, maxLen = 200): string {
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
+}
 
-app.post('/api/inquiries', (req, res) => {
+app.get('/api/health', (_req, res) => {
+  return res.json({
+    ok: true,
+    status: 'healthy',
+    environment: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/site-settings', async (_req, res) => {
   try {
-    const { name, email, phone, tourTitle, tourSlug, date, travelers, notes, source } = req.body || {};
+    const settings = await getStoredSiteSettings();
+    return res.json({ success: true, settings });
+  } catch (err: any) {
+    console.error('Error loading site settings:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load site settings.' });
+  }
+});
+
+app.put('/api/admin/site-settings', requireAdminAuth, async (req, res) => {
+  try {
+    const payload = req.body && typeof req.body === 'object' ? req.body : {};
+    const settings = await saveStoredSiteSettings(payload);
+    return res.json({ success: true, settings });
+  } catch (err: any) {
+    console.error('Error saving site settings:', err);
+    return res.status(500).json({ success: false, error: 'Failed to save site settings.' });
+  }
+});
+
+app.post('/api/inquiries', async (req, res) => {
+  const clientIp = getClientIp(req);
+  if (!checkPublicRateLimit(`inquiry:${clientIp}`, 20, 15 * 60 * 1000)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Too many inquiries submitted. Please wait a few minutes or contact us via WhatsApp.',
+    });
+  }
+
+  try {
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    const name = sanitizeField(body.name, 120);
+    const email = sanitizeField(body.email, 160);
+    const phone = sanitizeField(body.phone, 40);
+
     if (!name || (!email && !phone)) {
       return res.status(400).json({ success: false, error: 'Name and either email or phone number are required.' });
     }
@@ -1063,25 +1194,46 @@ app.post('/api/inquiries', (req, res) => {
       id: bookingId,
       bookingId,
       name,
-      email: email || '',
-      phone: phone || '',
-      tourTitle: tourTitle || 'General Custom Itinerary',
-      tourSlug: tourSlug || '',
-      date: date || 'Flexible',
-      travelers: travelers || '2',
-      notes: notes || '',
-      source: source || 'Website Custom Proposal',
+      email,
+      phone,
+      tourTitle: sanitizeField(body.tourTitle, 200) || 'General Custom Itinerary',
+      tourSlug: sanitizeField(body.tourSlug, 160),
+      date: sanitizeField(body.date, 80) || 'Flexible',
+      travelers: sanitizeField(body.travelers, 40) || '2',
+      notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 2000) : '',
+      source: sanitizeField(body.source, 160) || 'Website Custom Proposal',
       createdAt: new Date().toISOString(),
-      status: 'new'
+      status: 'new' as BookingStatus,
     };
 
-    inquiriesStore.unshift(newInquiry);
-    console.log(`[PROPOSAL INQUIRY LOGGED] #${bookingId} for "${newInquiry.tourTitle}" by ${name} (${email || phone})`);
+    const [emailResult, telegramResult] = await Promise.all([
+      sendEmailNotification(newInquiry).catch((e) => ({
+        success: false,
+        details: e?.message || 'Email error',
+        recipient: '',
+      })),
+      sendTelegramNotification(newInquiry).catch((e) => ({
+        success: false,
+        details: e?.message || 'Telegram error',
+      })),
+    ]);
+
+    const recorded = {
+      ...newInquiry,
+      emailSent: Boolean(emailResult.success),
+      emailRecipient: emailResult.recipient || '',
+      emailDetails: emailResult.details,
+      telegramSent: Boolean(telegramResult.success),
+      telegramDetails: telegramResult.details,
+    };
+
+    saveBookingRecord(recorded);
+    console.log(`[PROPOSAL INQUIRY LOGGED] #${bookingId} for "${newInquiry.tourTitle}"`);
 
     return res.json({
       success: true,
       bookingId,
-      message: 'Your inquiry has been received. Our team in Luxor will contact you within 12 hours.'
+      message: 'Your inquiry has been received. Our team in Luxor will contact you within 12 hours.',
     });
   } catch (err: any) {
     console.error('Error handling inquiry:', err);
@@ -1089,21 +1241,295 @@ app.post('/api/inquiries', (req, res) => {
   }
 });
 
-app.get('/api/bookings', (_req, res) => {
-  return res.json({ success: true, bookings: inquiriesStore });
+app.get('/api/bookings', requireAdminAuth, (_req, res) => {
+  const bookings = getAllBookings();
+  return res.json({ success: true, bookings });
 });
 
-app.get('/api/notifications/settings', (_req, res) => {
-  return res.json(notificationSettings);
+app.patch('/api/admin/bookings/:id', requireAdminAuth, (req, res) => {
+  const status = req.body?.status;
+  if (status !== 'new' && status !== 'contacted' && status !== 'confirmed' && status !== 'archived') {
+    return res.status(400).json({ success: false, error: 'Invalid booking status.' });
+  }
+  const updated = updateBookingStatus(req.params.id, status);
+  if (!updated) {
+    return res.status(404).json({ success: false, error: 'Booking inquiry not found.' });
+  }
+  return res.json({ success: true, booking: updated });
 });
 
-app.post('/api/notifications/settings', (req, res) => {
-  notificationSettings = { ...notificationSettings, ...req.body };
-  return res.json({ success: true, settings: notificationSettings });
+app.delete('/api/admin/bookings/:id', requireAdminAuth, (req, res) => {
+  const deleted = deleteBookingRecord(req.params.id);
+  if (!deleted) {
+    return res.status(404).json({ success: false, error: 'Booking inquiry not found.' });
+  }
+  return res.json({ success: true, deletedId: req.params.id });
 });
 
-app.post('/api/notifications/test-telegram', (_req, res) => {
-  return res.json({ success: true, message: 'Test message received' });
+app.get('/api/notifications/settings', requireAdminAuth, (_req, res) => {
+  const s = getNotificationSettings();
+  return res.json({
+    notificationEmail: s.notificationEmail || '',
+    telegramChatId: s.telegramChatId || '',
+    smtpHost: s.smtpHost || '',
+    smtpPort: s.smtpPort || 587,
+    smtpUser: s.smtpUser || '',
+    smtpSecure: Boolean(s.smtpSecure),
+    hasTelegramBotToken: Boolean(s.telegramBotToken),
+    hasSmtpPass: Boolean(s.smtpPass),
+  });
+});
+
+app.post('/api/notifications/settings', requireAdminAuth, (req, res) => {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const saved = saveNotificationSettings({
+    notificationEmail: typeof body.notificationEmail === 'string' ? body.notificationEmail : undefined,
+    telegramChatId: typeof body.telegramChatId === 'string' ? body.telegramChatId : undefined,
+    smtpHost: typeof body.smtpHost === 'string' ? body.smtpHost : undefined,
+    smtpPort: Number.isFinite(Number(body.smtpPort)) ? Number(body.smtpPort) : undefined,
+    smtpUser: typeof body.smtpUser === 'string' ? body.smtpUser : undefined,
+    smtpSecure: typeof body.smtpSecure === 'boolean' ? body.smtpSecure : undefined,
+    telegramBotToken: typeof body.telegramBotToken === 'string' ? body.telegramBotToken : undefined,
+    smtpPass: typeof body.smtpPass === 'string' ? body.smtpPass : undefined,
+  });
+
+  return res.json({
+    success: true,
+    settings: {
+      notificationEmail: saved.notificationEmail || '',
+      telegramChatId: saved.telegramChatId || '',
+      smtpHost: saved.smtpHost || '',
+      smtpPort: saved.smtpPort || 587,
+      smtpUser: saved.smtpUser || '',
+      smtpSecure: Boolean(saved.smtpSecure),
+      hasTelegramBotToken: Boolean(saved.telegramBotToken),
+      hasSmtpPass: Boolean(saved.smtpPass),
+    },
+  });
+});
+
+app.post('/api/notifications/test-telegram', requireAdminAuth, async (req, res) => {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const current = getNotificationSettings();
+  const token =
+    typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()
+      ? body.telegramBotToken.trim()
+      : current.telegramBotToken || '';
+  const chatId =
+    typeof body.telegramChatId === 'string' && body.telegramChatId.trim()
+      ? body.telegramChatId.trim()
+      : current.telegramChatId || '';
+
+  const result = await testTelegramBot(token, chatId);
+  return res.status(result.success ? 200 : 400).json(result);
+});
+
+app.get('/api/admin/system-status', requireAdminAuth, (_req, res) => {
+  const notif = getNotificationSettings();
+  return res.json({
+    success: true,
+    status: {
+      nodeEnv: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+      geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+      adminPasswordSecretSet: Boolean((process.env.ADMIN_PASSWORD || '').trim()),
+      adminSessionSecretSet: Boolean((process.env.ADMIN_SESSION_SECRET || '').trim()),
+      supabaseConfigured: isSupabaseConfigured(),
+      telegramConfigured: Boolean(notif.telegramBotToken && notif.telegramChatId),
+      smtpConfigured: Boolean(notif.smtpHost && notif.smtpUser && notif.smtpPass),
+    },
+  });
+});
+
+// -------------------------------------------------------------
+// 5. PUBLIC TOURS CATALOG API & ADMIN DASHBOARD API (SUPABASE-READY)
+// -------------------------------------------------------------
+app.get('/api/tours', async (_req, res) => {
+  try {
+    const { tours } = await getAllStoredTours();
+    rebuildAiSummary(tours);
+    return res.json({ success: true, tours, count: tours.length });
+  } catch (err: any) {
+    console.error('Error fetching public tours:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load tours catalog.' });
+  }
+});
+
+// Admin Auth Routes
+app.get('/api/admin/auth/status', async (req, res) => {
+  try {
+    const status = await getAdminAuthStatus(req.headers.authorization);
+    return res.json({ success: true, ...status });
+  } catch (err: any) {
+    console.error('Error checking admin auth status:', err);
+    return res.status(500).json({ success: false, error: 'Failed to check admin auth status.' });
+  }
+});
+
+app.post('/api/admin/auth/claim', async (req, res) => {
+  const clientIp = getClientIp(req);
+  const limit = checkAuthRateLimit(clientIp);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    return res.status(429).json({
+      success: false,
+      error: `Too many authentication attempts. Try again in ${limit.retryAfterSeconds} seconds.`,
+    });
+  }
+
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const result = await claimFirstRunAdminPassword(password);
+    if (!result.ok) {
+      recordAuthFailure(clientIp);
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    clearAuthFailures(clientIp);
+    return res.json({ success: true, token: result.token, expiresAt: result.expiresAt });
+  } catch (err: any) {
+    console.error('Error claiming admin password:', err);
+    return res.status(500).json({ success: false, error: 'Failed to configure admin password.' });
+  }
+});
+
+app.post('/api/admin/auth/login', async (req, res) => {
+  const clientIp = getClientIp(req);
+  const limit = checkAuthRateLimit(clientIp);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    return res.status(429).json({
+      success: false,
+      error: `Too many failed sign-in attempts. Try again in ${limit.retryAfterSeconds} seconds.`,
+    });
+  }
+
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const result = await verifyAdminLogin(password);
+    if (!result.ok) {
+      recordAuthFailure(clientIp);
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    clearAuthFailures(clientIp);
+    return res.json({ success: true, token: result.token, expiresAt: result.expiresAt });
+  } catch (err: any) {
+    console.error('Error signing in admin:', err);
+    return res.status(500).json({ success: false, error: 'Failed to verify admin password.' });
+  }
+});
+
+// Protected Admin Tours CRUD & Supabase Sync Routes
+app.get('/api/admin/tours', requireAdminAuth, async (_req, res) => {
+  try {
+    const [{ tours, storageMode }, supabaseStatus] = await Promise.all([
+      getAllStoredTours(),
+      getSupabaseStatus(),
+    ]);
+    rebuildAiSummary(tours);
+    return res.json({
+      success: true,
+      tours,
+      count: tours.length,
+      storageMode,
+      supabaseStatus,
+    });
+  } catch (err: any) {
+    console.error('Error fetching admin tours:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load tours catalog.' });
+  }
+});
+
+app.post('/api/admin/tours', requireAdminAuth, async (req, res) => {
+  try {
+    const payload = (req.body && typeof req.body === 'object') ? req.body : {};
+    const result = await createStoredTour(payload);
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    const { tours } = await getAllStoredTours();
+    rebuildAiSummary(tours);
+    return res.status(201).json({
+      success: true,
+      tour: result.tour,
+      storageMode: result.storageMode,
+    });
+  } catch (err: any) {
+    console.error('Error creating tour:', err);
+    return res.status(500).json({ success: false, error: 'Failed to create tour.' });
+  }
+});
+
+app.put('/api/admin/tours/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const payload = (req.body && typeof req.body === 'object') ? req.body : {};
+    const result = await updateStoredTour(id, payload);
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    const { tours } = await getAllStoredTours();
+    rebuildAiSummary(tours);
+    return res.json({
+      success: true,
+      tour: result.tour,
+      storageMode: result.storageMode,
+    });
+  } catch (err: any) {
+    console.error('Error updating tour:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update tour.' });
+  }
+});
+
+app.delete('/api/admin/tours/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const result = await deleteStoredTour(id);
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    const { tours } = await getAllStoredTours();
+    rebuildAiSummary(tours);
+    return res.json({
+      success: true,
+      deletedId: result.deletedId,
+      storageMode: result.storageMode,
+    });
+  } catch (err: any) {
+    console.error('Error deleting tour:', err);
+    return res.status(500).json({ success: false, error: 'Failed to delete tour.' });
+  }
+});
+
+app.post('/api/admin/tours/sync-supabase', requireAdminAuth, async (_req, res) => {
+  try {
+    const result = await syncAllToursToSupabase();
+    if (!result.ok) {
+      return res.status(400).json({ success: false, error: result.error || 'Supabase sync failed.' });
+    }
+    const supabaseStatus = await getSupabaseStatus();
+    return res.json({
+      success: true,
+      syncedCount: result.syncedCount,
+      supabaseStatus,
+    });
+  } catch (err: any) {
+    console.error('Error syncing tours to Supabase:', err);
+    return res.status(500).json({ success: false, error: 'Failed to sync catalog to Supabase.' });
+  }
+});
+
+app.get('/api/admin/supabase-schema', requireAdminAuth, (_req, res) => {
+  try {
+    const schemaPath = path.join(__dirname, 'supabase', 'schema.sql');
+    const sql = fs.existsSync(schemaPath) ? fs.readFileSync(schemaPath, 'utf8') : '';
+    return res.json({ success: true, sql });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: 'Failed to read Supabase schema.' });
+  }
+});
+
+// Ensure unmatched /api/* calls always return JSON 404 instead of SPA HTML
+app.all('/api/*', (_req, res) => {
+  return res.status(404).json({ success: false, error: 'API endpoint not found.' });
 });
 
 // Setup dev server or static file serving
@@ -1123,7 +1549,7 @@ if (!isProduction) {
   app.use(vite.middlewares);
 } else {
   const distPath = path.resolve(__dirname, 'dist');
-  app.use(express.static(distPath));
+  app.use(express.static(distPath, { maxAge: '7d', index: false }));
   app.get('*', (_req, res) => {
     res.sendFile(path.resolve(distPath, 'index.html'));
   });

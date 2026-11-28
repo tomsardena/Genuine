@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link } from '../utils/router';
-import { TOURS_DATA } from '../data/tours';
+import { useTours } from '../context/ToursContext';
 import { DESTINATIONS_DATA } from '../data/destinations';
 import { FAQS_DATA } from '../data/faqs';
 import { SITE_SETTINGS } from '../data/siteSettings';
@@ -29,14 +29,15 @@ import {
 } from 'lucide-react';
 
 export const HomePage: React.FC = () => {
+  const { tours } = useTours();
   const [inquiryModalOpen, setInquiryModalOpen] = useState(false);
   const [expandedFaq, setExpandedFaq] = useState<number | null>(null);
 
   // Nile Cruises (e.g. Royal Ruby, Nile Premium)
-  const nileCruises = TOURS_DATA.filter(t => t.category === 'Nile Cruises').slice(0, 3);
+  const nileCruises = tours.filter(t => t.category === 'Nile Cruises').slice(0, 3);
 
   // Top Land Excursions (Giza, Luxor West/East Bank, Abu Simbel)
-  const topExcursions = TOURS_DATA.filter(t =>
+  const topExcursions = tours.filter(t =>
     t.slug.includes('giza-pyramids') ||
     t.slug.includes('luxors-west-east') ||
     t.slug.includes('sunrise-hot-air-balloon') ||
@@ -44,7 +45,7 @@ export const HomePage: React.FC = () => {
   ).slice(0, 4);
 
   // Private Transfers preview
-  const transferTours = TOURS_DATA.filter(t => t.category === 'Private Transfers').slice(0, 3);
+  const transferTours = tours.filter(t => t.category === 'Private Transfers').slice(0, 3);
 
   const homeKeywords = [
     'Genuine Egypte',

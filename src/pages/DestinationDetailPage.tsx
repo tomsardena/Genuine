@@ -1,6 +1,6 @@
 import React from 'react';
 import { getDestinationBySlug } from '../data/destinations';
-import { TOURS_DATA } from '../data/tours';
+import { useTours } from '../context/ToursContext';
 import { TourCard } from '../components/TourCard';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 import { SEOHead } from '../components/SEOHead';
@@ -13,6 +13,7 @@ interface DestinationDetailPageProps {
 }
 
 export const DestinationDetailPage: React.FC<DestinationDetailPageProps> = ({ slug }) => {
+  const { tours } = useTours();
   const destination = getDestinationBySlug(slug);
 
   if (!destination) {
@@ -28,7 +29,7 @@ export const DestinationDetailPage: React.FC<DestinationDetailPageProps> = ({ sl
   }
 
   // Find tours matching this destination
-  const matchedTours = TOURS_DATA.filter(t =>
+  const matchedTours = tours.filter(t =>
     t.destination.toLowerCase().includes(destination.name.split(' ')[0].toLowerCase()) ||
     t.destination.toLowerCase().includes(destination.slug.toLowerCase()) ||
     (destination.slug === 'nile-river' && t.category === 'Nile Cruises') ||

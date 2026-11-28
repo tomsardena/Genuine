@@ -6,17 +6,26 @@ import nodemailer from 'nodemailer';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
-const dataDir = path.join(rootDir, 'data');
-const bookingsFilePath = path.join(dataDir, 'bookings.json');
-const configFilePath = path.join(dataDir, 'notifications_config.json');
+const dataDir = path.resolve(rootDir, 'data');
+const bookingsFilePath = path.resolve(dataDir, 'bookings.json');
+const configFilePath = path.resolve(dataDir, 'notifications_config.json');
 
-// Ensure data directory exists
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+if (
+  !bookingsFilePath.startsWith(dataDir + path.sep) ||
+  !configFilePath.startsWith(dataDir + path.sep)
+) {
+  throw new Error('Invalid notification storage path configuration.');
 }
+
+if (!fs.existsSync(dataDir)) {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+}
+
+export type BookingStatus = 'new' | 'contacted' | 'confirmed' | 'archived';
 
 export interface BookingInquiry {
   id: string;
+  bookingId?: string;
   name: string;
   email: string;
   phone?: string;
@@ -27,6 +36,7 @@ export interface BookingInquiry {
   notes?: string;
   createdAt: string;
   source?: string;
+  status?: BookingStatus;
   emailSent?: boolean;
   emailRecipient?: string;
   emailDetails?: string;
@@ -45,11 +55,25 @@ export interface NotificationSettings {
   smtpSecure?: boolean;
 }
 
+// Keep any runtime-entered sensitive secrets strictly in memory (never written to disk files)
+let runtimeSecrets: { telegramBotToken: string; smtpPass: string } = {
+  telegramBotToken: '',
+  smtpPass: '',
+};
+
+function stripCrlf(value: string): string {
+  return value.replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+function isValidTelegramToken(token: string): boolean {
+  return /^\d{5,15}:[A-Za-z0-9_-]{20,100}$/.test(token.trim());
+}
+
 /**
- * Loads notifications configuration from environment variables and saved config file
+ * Loads non-secret notification settings from disk and secrets strictly from process.env / memory
  */
 export function getNotificationSettings(): NotificationSettings {
-  let fileConfig: NotificationSettings = {};
+  let fileConfig: Partial<NotificationSettings> = {};
   try {
     if (fs.existsSync(configFilePath)) {
       fileConfig = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
@@ -59,64 +83,119 @@ export function getNotificationSettings(): NotificationSettings {
   }
 
   return {
-    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || fileConfig.telegramBotToken || '',
-    telegramChatId: process.env.TELEGRAM_CHAT_ID || fileConfig.telegramChatId || '',
+    telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim() || runtimeSecrets.telegramBotToken || '',
+    telegramChatId: (process.env.TELEGRAM_CHAT_ID || '').trim() || fileConfig.telegramChatId || '',
     notificationEmail:
-      process.env.NOTIFICATION_EMAIL ||
+      (process.env.NOTIFICATION_EMAIL || '').trim() ||
       fileConfig.notificationEmail ||
       'info@genuineegypte.com, kemethurghada.ag@gmail.com',
-    smtpHost: process.env.SMTP_HOST || fileConfig.smtpHost || '',
-    smtpPort: parseInt(process.env.SMTP_PORT || String(fileConfig.smtpPort || 587), 10),
-    smtpUser: process.env.SMTP_USER || fileConfig.smtpUser || '',
-    smtpPass: process.env.SMTP_PASS || fileConfig.smtpPass || '',
-    smtpSecure: process.env.SMTP_SECURE === 'true' || fileConfig.smtpSecure || false
+    smtpHost: (process.env.SMTP_HOST || '').trim() || fileConfig.smtpHost || '',
+    smtpPort: parseInt(process.env.SMTP_PORT || String(fileConfig.smtpPort || 587), 10) || 587,
+    smtpUser: (process.env.SMTP_USER || '').trim() || fileConfig.smtpUser || '',
+    smtpPass: (process.env.SMTP_PASS || '').trim() || runtimeSecrets.smtpPass || '',
+    smtpSecure: process.env.SMTP_SECURE === 'true' || Boolean(fileConfig.smtpSecure),
   };
 }
 
 /**
- * Save notification configuration at runtime
+ * Save non-secret notification configuration to disk; keep tokens/passwords in memory only
  */
 export function saveNotificationSettings(settings: Partial<NotificationSettings>): NotificationSettings {
   const current = getNotificationSettings();
-  const merged: NotificationSettings = {
-    ...current,
-    ...settings
+
+  if (typeof settings.telegramBotToken === 'string' && settings.telegramBotToken.trim()) {
+    runtimeSecrets.telegramBotToken = settings.telegramBotToken.trim().slice(0, 200);
+  }
+  if (typeof settings.smtpPass === 'string' && settings.smtpPass.trim()) {
+    runtimeSecrets.smtpPass = settings.smtpPass.trim().slice(0, 200);
+  }
+
+  const nonSecretConfig = {
+    telegramChatId:
+      typeof settings.telegramChatId === 'string'
+        ? stripCrlf(settings.telegramChatId).slice(0, 80)
+        : current.telegramChatId || '',
+    notificationEmail:
+      typeof settings.notificationEmail === 'string'
+        ? stripCrlf(settings.notificationEmail).slice(0, 320)
+        : current.notificationEmail || 'info@genuineegypte.com, kemethurghada.ag@gmail.com',
+    smtpHost:
+      typeof settings.smtpHost === 'string'
+        ? stripCrlf(settings.smtpHost).slice(0, 160)
+        : current.smtpHost || '',
+    smtpPort:
+      Number.isFinite(Number(settings.smtpPort)) && Number(settings.smtpPort) > 0
+        ? Math.min(65535, Math.max(1, Number(settings.smtpPort)))
+        : current.smtpPort || 587,
+    smtpUser:
+      typeof settings.smtpUser === 'string'
+        ? stripCrlf(settings.smtpUser).slice(0, 160)
+        : current.smtpUser || '',
+    smtpSecure:
+      typeof settings.smtpSecure === 'boolean' ? settings.smtpSecure : Boolean(current.smtpSecure),
   };
 
-  fs.writeFileSync(configFilePath, JSON.stringify(merged, null, 2), 'utf-8');
-  return merged;
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  }
+  fs.writeFileSync(configFilePath, JSON.stringify(nonSecretConfig, null, 2), {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+
+  return getNotificationSettings();
 }
 
 /**
- * Persist booking inquiry record to disk
+ * Persist booking inquiry record to disk (bounded to latest 500 records)
  */
 export function saveBookingRecord(booking: BookingInquiry): void {
   try {
-    let list: BookingInquiry[] = [];
-    if (fs.existsSync(bookingsFilePath)) {
-      list = JSON.parse(fs.readFileSync(bookingsFilePath, 'utf-8'));
-    }
-    list.unshift(booking);
-    // Keep last 500 bookings
+    let list = getAllBookings();
+    list.unshift({ ...booking, status: booking.status || 'new' });
     if (list.length > 500) list = list.slice(0, 500);
-    fs.writeFileSync(bookingsFilePath, JSON.stringify(list, null, 2), 'utf-8');
+    fs.writeFileSync(bookingsFilePath, JSON.stringify(list, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
   } catch (err) {
     console.error('Failed to save booking inquiry to disk:', err);
   }
 }
 
-/**
- * Get all saved bookings
- */
 export function getAllBookings(): BookingInquiry[] {
   try {
     if (fs.existsSync(bookingsFilePath)) {
-      return JSON.parse(fs.readFileSync(bookingsFilePath, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(bookingsFilePath, 'utf-8'));
+      return Array.isArray(parsed) ? parsed : [];
     }
   } catch (err) {
     console.error('Failed to load bookings:', err);
   }
   return [];
+}
+
+export function updateBookingStatus(id: string, status: BookingStatus): BookingInquiry | null {
+  const list = getAllBookings();
+  const idx = list.findIndex((b) => b.id === id);
+  if (idx === -1) return null;
+  list[idx] = { ...list[idx], status };
+  fs.writeFileSync(bookingsFilePath, JSON.stringify(list, null, 2), {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+  return list[idx];
+}
+
+export function deleteBookingRecord(id: string): boolean {
+  const list = getAllBookings();
+  const next = list.filter((b) => b.id !== id);
+  if (next.length === list.length) return false;
+  fs.writeFileSync(bookingsFilePath, JSON.stringify(next, null, 2), {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+  return true;
 }
 
 /**
@@ -127,27 +206,31 @@ export async function sendTelegramNotification(
   customSettings?: NotificationSettings
 ): Promise<{ success: boolean; details: string }> {
   const settings = customSettings || getNotificationSettings();
-  const token = settings.telegramBotToken?.trim();
-  const chatId = settings.telegramChatId?.trim();
+  const token = (settings.telegramBotToken || '').trim();
+  const chatId = (settings.telegramChatId || '').trim();
 
   if (!token || !chatId) {
-    const msg = 'Telegram bot token or chat ID is not configured.';
-    console.warn(`[Telegram Alert] ${msg}`);
-    return { success: false, details: msg };
+    return { success: false, details: 'Telegram bot token or chat ID is not configured.' };
+  }
+  if (!isValidTelegramToken(token)) {
+    return { success: false, details: 'Invalid Telegram bot token format.' };
   }
 
-  const tourUrl = booking.tourSlug
-    ? `https://genuineegypte.com/booking/${booking.tourSlug}/`
+  const safeSlug = booking.tourSlug ? encodeURIComponent(booking.tourSlug) : '';
+  const tourUrl = safeSlug
+    ? `https://genuineegypte.com/booking/${safeSlug}/`
     : 'https://genuineegypte.com/tours';
+
+  const safeEmail = escapeHtml(booking.email || 'Not provided');
+  const safePhone = escapeHtml(booking.phone || 'Not provided');
 
   const telegramMessage = `
 🏛️ <b>NEW BOOKING INQUIRY — Genuine Egypte</b>
 ━━━━━━━━━━━━━━━━━━━━━
-📋 <b>Booking ID:</b> <code>${booking.id}</code>
+📋 <b>Booking ID:</b> <code>${escapeHtml(booking.id)}</code>
 👤 <b>Guest Name:</b> ${escapeHtml(booking.name)}
-📧 <b>Email:</b> <a href="mailto:${booking.email}">${escapeHtml(booking.email)}</a>
-📞 <b>Phone / WhatsApp:</b> ${booking.phone ? `<a href="tel:${booking.phone}">${escapeHtml(booking.phone)}</a>` : '<i>Not provided</i>'}
-
+📧 <b>Email:</b> ${booking.email ? `<a href="mailto:${safeEmail}">${safeEmail}</a>` : '<i>Not provided</i>'}
+📞 <b>Phone / WhatsApp:</b> ${booking.phone ? `<a href="tel:${safePhone}">${safePhone}</a>` : '<i>Not provided</i>'}
 🗺️ <b>Tour:</b> <a href="${tourUrl}">${escapeHtml(booking.tourTitle || 'Tailor-Made Tour')}</a>
 📅 <b>Preferred Date:</b> ${escapeHtml(booking.date || 'Flexible')}
 👥 <b>Travelers:</b> ${escapeHtml(booking.travelers || '2 Travelers')}
@@ -155,8 +238,8 @@ export async function sendTelegramNotification(
 📝 <b>Notes / Special Requests:</b>
 ${escapeHtml(booking.notes || 'None specified')}
 
-⏰ <b>Received At:</b> ${booking.createdAt}
-🌐 <b>Origin:</b> ${booking.source || 'Website'}
+⏰ <b>Received At:</b> ${escapeHtml(booking.createdAt)}
+🌐 <b>Origin:</b> ${escapeHtml(booking.source || 'Website')}
 ━━━━━━━━━━━━━━━━━━━━━
 ⚡ <i>Reply promptly via WhatsApp or email to confirm luxury arrangements.</i>
 `.trim();
@@ -164,28 +247,21 @@ ${escapeHtml(booking.notes || 'None specified')}
   try {
     const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
         text: telegramMessage,
         parse_mode: 'HTML',
-        disable_web_page_preview: false
-      })
+        disable_web_page_preview: false,
+      }),
     });
 
     const data = await response.json();
     if (data.ok) {
-      console.log(`[Telegram Alert] Sent booking inquiry #${booking.id} to chat ${chatId}`);
       return { success: true, details: `Delivered to Telegram chat ${chatId}` };
-    } else {
-      const err = data.description || 'Telegram API returned an error';
-      console.error(`[Telegram Alert] Failed: ${err}`);
-      return { success: false, details: err };
     }
+    return { success: false, details: data.description || 'Telegram API returned an error' };
   } catch (err: any) {
-    console.error('[Telegram Alert] Exception sending message:', err);
     return { success: false, details: err?.message || 'Network error reaching Telegram API' };
   }
 }
@@ -197,6 +273,16 @@ export async function testTelegramBot(
   token: string,
   chatId: string
 ): Promise<{ success: boolean; message: string }> {
+  const cleanToken = (token || '').trim();
+  const cleanChatId = (chatId || '').trim();
+
+  if (!cleanToken || !cleanChatId) {
+    return { success: false, message: 'Telegram Bot Token and Chat ID are required.' };
+  }
+  if (!isValidTelegramToken(cleanToken)) {
+    return { success: false, message: 'Invalid Telegram Bot Token format.' };
+  }
+
   try {
     const testText = `
 🏛️ <b>Genuine Egypte — Telegram Connection Test</b>
@@ -209,22 +295,21 @@ You will receive all direct travel inquiries and booking requests here in real-t
 ━━━━━━━━━━━━━━━━━━━━━
 `.trim();
 
-    const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const response = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        chat_id: chatId,
+        chat_id: cleanChatId,
         text: testText,
-        parse_mode: 'HTML'
-      })
+        parse_mode: 'HTML',
+      }),
     });
 
     const data = await response.json();
     if (data.ok) {
       return { success: true, message: 'Test message sent successfully to your Telegram bot!' };
-    } else {
-      return { success: false, message: data.description || 'Telegram API error' };
     }
+    return { success: false, message: data.description || 'Telegram API error' };
   } catch (err: any) {
     return { success: false, message: err?.message || 'Connection error' };
   }
@@ -238,9 +323,16 @@ export async function sendEmailNotification(
   customSettings?: NotificationSettings
 ): Promise<{ success: boolean; details: string; recipient: string }> {
   const settings = customSettings || getNotificationSettings();
-  const recipient = settings.notificationEmail || 'info@genuineegypte.com, kemethurghada.ag@gmail.com';
+  const recipient = stripCrlf(
+    settings.notificationEmail || 'info@genuineegypte.com, kemethurghada.ag@gmail.com'
+  );
 
-  const subject = `[New Booking Inquiry #${booking.id}] ${booking.tourTitle || 'Egypt Tour'} - ${booking.name}`;
+  const safeSubjectTour = stripCrlf(booking.tourTitle || 'Egypt Tour');
+  const safeSubjectName = stripCrlf(booking.name);
+  const subject = `[New Booking Inquiry #${stripCrlf(booking.id)}] ${safeSubjectTour} - ${safeSubjectName}`;
+
+  const safeEmailAttr = escapeHtml(stripCrlf(booking.email || ''));
+  const safePhoneAttr = escapeHtml(stripCrlf(booking.phone || ''));
 
   const htmlBody = `
 <!DOCTYPE html>
@@ -248,75 +340,25 @@ export async function sendEmailNotification(
 <head>
   <meta charset="utf-8">
   <title>New Booking Inquiry</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f6f3ee; color: #1c1917; margin: 0; padding: 24px; }
-    .container { max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; overflow: hidden; border: 1px solid #e7e5e4; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
-    .header { background: #1c1917; padding: 28px 24px; text-align: center; border-bottom: 3px solid #d97706; }
-    .header h1 { margin: 0; color: #ffffff; font-size: 20px; font-weight: 700; letter-spacing: 0.5px; }
-    .header p { margin: 4px 0 0; color: #fbbf24; font-size: 12px; text-transform: uppercase; letter-spacing: 1.5px; }
-    .content { padding: 28px 24px; }
-    .badge { display: inline-block; background: #fef3c7; color: #92400e; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 600; margin-bottom: 16px; }
-    .grid { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
-    .grid td { padding: 10px 0; border-bottom: 1px solid #f5f5f4; font-size: 14px; }
-    .label { color: #78716c; width: 140px; font-weight: 500; }
-    .value { color: #1c1917; font-weight: 600; }
-    .notes-box { background: #fafaf9; border-left: 3px solid #d97706; padding: 14px 16px; border-radius: 0 8px 8px 0; font-size: 13px; color: #44403c; line-height: 1.6; margin: 16px 0 24px; white-space: pre-wrap; }
-    .actions { text-align: center; padding-top: 10px; }
-    .button { display: inline-block; background: #d97706; color: #ffffff !important; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-size: 13px; font-weight: 600; }
-    .footer { background: #f5f5f4; padding: 16px 24px; text-align: center; font-size: 11px; color: #78716c; border-top: 1px solid #e7e5e4; }
-  </style>
 </head>
-<body>
-  <div class="container">
-    <div class="header">
-      <h1>GENUINE EGYPTE</h1>
-      <p>Luxury Nile Expeditions & Tailor-Made Cultural Tours</p>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f6f3ee; color: #1c1917; margin: 0; padding: 24px;">
+  <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; overflow: hidden; border: 1px solid #e7e5e4;">
+    <div style="background: #1c1917; padding: 24px; text-align: center; border-bottom: 3px solid #d97706;">
+      <h1 style="margin: 0; color: #ffffff; font-size: 20px;">GENUINE EGYPTE</h1>
+      <p style="margin: 4px 0 0; color: #fbbf24; font-size: 12px; letter-spacing: 1.5px;">LUXURY NILE EXPEDITIONS &amp; CULTURAL TOURS</p>
     </div>
-    <div class="content">
-      <span class="badge">Direct Website Inquiry • Reference #${booking.id}</span>
-      <h2 style="font-size: 18px; margin: 0 0 16px; color: #1c1917;">New Booking Request Received</h2>
-      
-      <table class="grid">
-        <tr>
-          <td class="label">Lead Guest:</td>
-          <td class="value">${escapeHtml(booking.name)}</td>
-        </tr>
-        <tr>
-          <td class="label">Email Address:</td>
-          <td class="value"><a href="mailto:${booking.email}" style="color: #b45309; text-decoration: none;">${escapeHtml(booking.email)}</a></td>
-        </tr>
-        <tr>
-          <td class="label">Phone / WhatsApp:</td>
-          <td class="value">${booking.phone ? `<a href="tel:${booking.phone}" style="color: #b45309; text-decoration: none;">${escapeHtml(booking.phone)}</a>` : 'Not provided'}</td>
-        </tr>
-        <tr>
-          <td class="label">Selected Tour:</td>
-          <td class="value">${escapeHtml(booking.tourTitle || 'Tailor-Made Egyptian Journey')}</td>
-        </tr>
-        <tr>
-          <td class="label">Preferred Date:</td>
-          <td class="value">${escapeHtml(booking.date || 'Flexible')}</td>
-        </tr>
-        <tr>
-          <td class="label">Party Size:</td>
-          <td class="value">${escapeHtml(booking.travelers || '2 Travelers')}</td>
-        </tr>
-        <tr>
-          <td class="label">Received:</td>
-          <td class="value">${booking.createdAt}</td>
-        </tr>
+    <div style="padding: 24px;">
+      <p style="font-size: 12px; color: #92400e; font-weight: 600;">Direct Website Inquiry • Reference #${escapeHtml(booking.id)}</p>
+      <table style="width: 100%; border-collapse: collapse; margin-bottom: 16px;">
+        <tr><td style="padding: 8px 0; color: #78716c;">Lead Guest:</td><td style="padding: 8px 0; font-weight: 600;">${escapeHtml(booking.name)}</td></tr>
+        <tr><td style="padding: 8px 0; color: #78716c;">Email:</td><td style="padding: 8px 0;"><a href="mailto:${safeEmailAttr}">${safeEmailAttr || 'Not provided'}</a></td></tr>
+        <tr><td style="padding: 8px 0; color: #78716c;">Phone / WhatsApp:</td><td style="padding: 8px 0;"><a href="tel:${safePhoneAttr}">${safePhoneAttr || 'Not provided'}</a></td></tr>
+        <tr><td style="padding: 8px 0; color: #78716c;">Tour:</td><td style="padding: 8px 0; font-weight: 600;">${escapeHtml(booking.tourTitle || 'Tailor-Made Egyptian Journey')}</td></tr>
+        <tr><td style="padding: 8px 0; color: #78716c;">Date:</td><td style="padding: 8px 0;">${escapeHtml(booking.date || 'Flexible')}</td></tr>
+        <tr><td style="padding: 8px 0; color: #78716c;">Travelers:</td><td style="padding: 8px 0;">${escapeHtml(booking.travelers || '2 Travelers')}</td></tr>
       </table>
-
-      <strong style="font-size: 12px; text-transform: uppercase; color: #78716c; letter-spacing: 0.5px;">Guest Notes & Special Requests:</strong>
-      <div class="notes-box">${escapeHtml(booking.notes || 'No special requests specified.')}</div>
-
-      <div class="actions">
-        <a href="mailto:${booking.email}?subject=Regarding%20Your%20Genuine%20Egypte%20Inquiry%20%23${booking.id}" class="button">Reply Directly to Traveler</a>
-      </div>
-    </div>
-    <div class="footer">
-      Genuine Egypte • 44 Khaled Ibn Al Waleed Street, Luxor, Egypt • Phone: +20 1070335551<br/>
-      This automated alert was dispatched instantly upon booking form submission on genuineegypte.com
+      <p style="font-size: 12px; text-transform: uppercase; color: #78716c;">Guest Notes:</p>
+      <div style="background: #fafaf9; border-left: 3px solid #d97706; padding: 12px 16px; white-space: pre-wrap;">${escapeHtml(booking.notes || 'No special requests specified.')}</div>
     </div>
   </div>
 </body>
@@ -328,22 +370,17 @@ NEW BOOKING INQUIRY — GENUINE EGYPTE
 Reference ID: ${booking.id}
 ------------------------------------------
 Lead Guest: ${booking.name}
-Email: ${booking.email}
+Email: ${booking.email || 'N/A'}
 Phone/WhatsApp: ${booking.phone || 'N/A'}
 Tour: ${booking.tourTitle || 'Tailor-Made Tour'}
 Preferred Date: ${booking.date || 'Flexible'}
 Travelers: ${booking.travelers || '2 Travelers'}
 Received: ${booking.createdAt}
 
-Special Requests / Notes:
+Notes:
 ${booking.notes || 'None'}
-
-Please reply promptly to confirm arrangements.
-------------------------------------------
-Genuine Egypte Office: +20 1070335551
 `.trim();
 
-  // If SMTP is configured, send via SMTP
   if (settings.smtpHost && settings.smtpUser && settings.smtpPass) {
     try {
       const transporter = nodemailer.createTransport({
@@ -352,34 +389,31 @@ Genuine Egypte Office: +20 1070335551
         secure: settings.smtpSecure || false,
         auth: {
           user: settings.smtpUser,
-          pass: settings.smtpPass
-        }
+          pass: settings.smtpPass,
+        },
       });
 
+      const replyToClean = booking.email ? stripCrlf(booking.email) : undefined;
       const info = await transporter.sendMail({
-        from: `"${settings.smtpUser.split('@')[0] || 'Genuine Egypte'}" <${settings.smtpUser}>`,
+        from: `"Genuine Egypte" <${stripCrlf(settings.smtpUser)}>`,
         to: recipient,
-        replyTo: booking.email,
+        ...(replyToClean ? { replyTo: replyToClean } : {}),
         subject,
         text: textBody,
-        html: htmlBody
+        html: htmlBody,
       });
 
-      console.log(`[Email Alert] Sent via SMTP to ${recipient}: ${info.messageId}`);
       return { success: true, details: `Delivered via SMTP (${info.messageId})`, recipient };
     } catch (err: any) {
-      console.error('[Email Alert] SMTP error:', err);
       return { success: false, details: `SMTP error: ${err.message}`, recipient };
     }
-  } else {
-    // If SMTP is not configured yet, record the email dispatch in logs
-    console.log(`[Email Alert Queued] No SMTP host configured yet. Target recipient: ${recipient}. Subject: "${subject}".`);
-    return {
-      success: true,
-      details: `Inquiry saved. Notification queued for ${recipient} (Configure SMTP in settings or .env to activate live SMTP delivery).`,
-      recipient
-    };
   }
+
+  return {
+    success: true,
+    details: `Inquiry saved. Configure SMTP_HOST, SMTP_USER, and SMTP_PASS in Settings -> Secrets to enable live SMTP dispatch.`,
+    recipient,
+  };
 }
 
 function escapeHtml(text: string): string {

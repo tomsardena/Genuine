@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { TOURS_DATA, TourCategory, TourItem } from '../data/tours';
+import { type TourCategory, type TourItem } from '../data/tours';
+import { useTours } from '../context/ToursContext';
 import { TourCard } from '../components/TourCard';
 import { Breadcrumbs, BreadcrumbItem } from '../components/Breadcrumbs';
 import { SEOHead } from '../components/SEOHead';
@@ -72,6 +73,7 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
   canonicalPath,
   customFilter
 }) => {
+  const { tours } = useTours();
   const isNileCruisesRoot = canonicalPath === '/nile-cruises' || canonicalPath === '/categories/nile-cruises';
   const isNileCruisesSection = category === 'Nile Cruises' || canonicalPath.includes('nile-cruises');
 
@@ -86,7 +88,7 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
       'Luxury Nile Cruises': 0,
       'ALL': 0
     };
-    TOURS_DATA.forEach(t => {
+    tours.forEach(t => {
       if (t.category === 'Nile Cruises') {
         counts['ALL']++;
         if (t.subCategory && counts[t.subCategory] !== undefined) {
@@ -95,18 +97,18 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
       }
     });
     return counts;
-  }, []);
+  }, [tours]);
 
   // Compute base tours matching category/filter
   const baseTours = useMemo(() => {
     if (customFilter) {
-      return TOURS_DATA.filter(customFilter);
+      return tours.filter(customFilter);
     }
     if (subCategory) {
-      return TOURS_DATA.filter(t => t.category === 'Nile Cruises' && t.subCategory === subCategory);
+      return tours.filter(t => t.category === 'Nile Cruises' && t.subCategory === subCategory);
     }
-    return TOURS_DATA.filter(t => t.category.toLowerCase() === category.toLowerCase());
-  }, [category, subCategory, customFilter]);
+    return tours.filter(t => t.category.toLowerCase() === category.toLowerCase());
+  }, [tours, category, subCategory, customFilter]);
 
   // Apply in-page tier filter if on main Nile cruises page
   const displayedTours = useMemo(() => {

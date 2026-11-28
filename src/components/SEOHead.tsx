@@ -107,16 +107,26 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
         script.type = 'application/ld+json';
         document.head.appendChild(script);
       }
-      script.textContent = JSON.stringify(jsonLd);
+      script.textContent = JSON.stringify(jsonLd)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026');
     }
   }, [title, description, canonicalPath, ogImage, ogImageAlt, ogType, keywords, robots, author, productData, jsonLd]);
 
+  const safeJsonLd = jsonLd
+    ? JSON.stringify(jsonLd)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+    : null;
+
   return (
     <>
-      {jsonLd && (
+      {safeJsonLd && (
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+          dangerouslySetInnerHTML={{ __html: safeJsonLd }}
         />
       )}
     </>
