@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import nodemailer from 'nodemailer';
+import { getSupabaseAdminClient, isSupabaseConfigured } from './supabaseClient.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -55,8 +56,29 @@ export interface NotificationSettings {
   smtpSecure?: boolean;
 }
 
-// Keep any runtime-entered sensitive secrets strictly in memory (never written to disk files)
-let runtimeSecrets: { telegramBotToken: string; smtpPass: string } = {
+interface SupabaseBookingRow {
+  id: string;
+  booking_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  tour_title: string;
+  tour_slug: string;
+  preferred_date: string;
+  travelers: string;
+  notes: string;
+  source: string;
+  status: BookingStatus;
+  email_sent: boolean;
+  email_recipient: string;
+  email_details: string;
+  telegram_sent: boolean;
+  telegram_details: string;
+  created_at: string;
+}
+
+// Keep any runtime-entered sensitive secrets strictly in memory (never written to disk or DB)
+const runtimeSecrets: { telegramBotToken: string; smtpPass: string } = {
   telegramBotToken: '',
   smtpPass: '',
 };
@@ -69,22 +91,92 @@ function isValidTelegramToken(token: string): boolean {
   return /^\d{5,15}:[A-Za-z0-9_-]{20,100}$/.test(token.trim());
 }
 
-/**
- * Loads non-secret notification settings from disk and secrets strictly from process.env / memory
- */
-export function getNotificationSettings(): NotificationSettings {
-  let fileConfig: Partial<NotificationSettings> = {};
+function readLocalConfig(): Partial<NotificationSettings> {
   try {
     if (fs.existsSync(configFilePath)) {
-      fileConfig = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+      return parsed && typeof parsed === 'object' ? (parsed as Partial<NotificationSettings>) : {};
     }
   } catch (err) {
     console.error('Failed reading notifications_config.json:', err);
   }
+  return {};
+}
 
+function readLocalBookings(): BookingInquiry[] {
+  try {
+    if (fs.existsSync(bookingsFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(bookingsFilePath, 'utf-8'));
+      return Array.isArray(parsed) ? (parsed as BookingInquiry[]) : [];
+    }
+  } catch (err) {
+    console.error('Failed to load local bookings:', err);
+  }
+  return [];
+}
+
+function writeLocalBookings(list: BookingInquiry[]): void {
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  }
+  fs.writeFileSync(bookingsFilePath, JSON.stringify(list.slice(0, 500), null, 2), {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+}
+
+function toSupabaseBookingRow(b: BookingInquiry): SupabaseBookingRow {
   return {
-    telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim() || runtimeSecrets.telegramBotToken || '',
-    telegramChatId: (process.env.TELEGRAM_CHAT_ID || '').trim() || fileConfig.telegramChatId || '',
+    id: b.id,
+    booking_id: b.bookingId || b.id,
+    name: b.name,
+    email: b.email || '',
+    phone: b.phone || '',
+    tour_title: b.tourTitle || '',
+    tour_slug: b.tourSlug || '',
+    preferred_date: b.date || 'Flexible',
+    travelers: b.travelers || '2',
+    notes: b.notes || '',
+    source: b.source || 'Website',
+    status: b.status || 'new',
+    email_sent: Boolean(b.emailSent),
+    email_recipient: b.emailRecipient || '',
+    email_details: b.emailDetails || '',
+    telegram_sent: Boolean(b.telegramSent),
+    telegram_details: b.telegramDetails || '',
+    created_at: b.createdAt || new Date().toISOString(),
+  };
+}
+
+function fromSupabaseBookingRow(row: SupabaseBookingRow): BookingInquiry {
+  return {
+    id: row.id,
+    bookingId: row.booking_id || row.id,
+    name: row.name,
+    email: row.email || '',
+    phone: row.phone || '',
+    tourTitle: row.tour_title || '',
+    tourSlug: row.tour_slug || '',
+    date: row.preferred_date || 'Flexible',
+    travelers: row.travelers || '2',
+    notes: row.notes || '',
+    source: row.source || 'Website',
+    status: row.status || 'new',
+    emailSent: Boolean(row.email_sent),
+    emailRecipient: row.email_recipient || '',
+    emailDetails: row.email_details || '',
+    telegramSent: Boolean(row.telegram_sent),
+    telegramDetails: row.telegram_details || '',
+    createdAt: row.created_at,
+  };
+}
+
+function mergeNotificationSettings(fileConfig: Partial<NotificationSettings>): NotificationSettings {
+  return {
+    telegramBotToken:
+      (process.env.TELEGRAM_BOT_TOKEN || '').trim() || runtimeSecrets.telegramBotToken || '',
+    telegramChatId:
+      (process.env.TELEGRAM_CHAT_ID || '').trim() || fileConfig.telegramChatId || '',
     notificationEmail:
       (process.env.NOTIFICATION_EMAIL || '').trim() ||
       fileConfig.notificationEmail ||
@@ -98,10 +190,42 @@ export function getNotificationSettings(): NotificationSettings {
 }
 
 /**
- * Save non-secret notification configuration to disk; keep tokens/passwords in memory only
+ * Loads non-secret notification settings (Supabase admin_config -> local file fallback)
+ * and secrets strictly from process.env / memory.
  */
-export function saveNotificationSettings(settings: Partial<NotificationSettings>): NotificationSettings {
-  const current = getNotificationSettings();
+export async function getNotificationSettings(): Promise<NotificationSettings> {
+  let config: Partial<NotificationSettings> = readLocalConfig();
+
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseAdminClient();
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('admin_config')
+          .select('value')
+          .eq('key', 'notification_settings')
+          .maybeSingle();
+
+        if (!error && data?.value && typeof data.value === 'object') {
+          config = { ...config, ...(data.value as Partial<NotificationSettings>) };
+        }
+      }
+    } catch {
+      // Fallback to local config
+    }
+  }
+
+  return mergeNotificationSettings(config);
+}
+
+/**
+ * Save non-secret notification configuration to disk and Supabase admin_config;
+ * keep tokens/passwords strictly in memory only.
+ */
+export async function saveNotificationSettings(
+  settings: Partial<NotificationSettings>
+): Promise<NotificationSettings> {
+  const current = await getNotificationSettings();
 
   if (typeof settings.telegramBotToken === 'string' && settings.telegramBotToken.trim()) {
     runtimeSecrets.telegramBotToken = settings.telegramBotToken.trim().slice(0, 200);
@@ -143,58 +267,148 @@ export function saveNotificationSettings(settings: Partial<NotificationSettings>
     mode: 0o600,
   });
 
-  return getNotificationSettings();
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseAdminClient();
+      if (supabase) {
+        await supabase.from('admin_config').upsert(
+          {
+            key: 'notification_settings',
+            value: nonSecretConfig,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'key' }
+        );
+      }
+    } catch {
+      // Non-fatal if Supabase table isn't initialized yet
+    }
+  }
+
+  return mergeNotificationSettings(nonSecretConfig);
 }
 
 /**
- * Persist booking inquiry record to disk (bounded to latest 500 records)
+ * Persist booking inquiry record to Supabase (when configured) and local disk
  */
-export function saveBookingRecord(booking: BookingInquiry): void {
-  try {
-    let list = getAllBookings();
-    list.unshift({ ...booking, status: booking.status || 'new' });
-    if (list.length > 500) list = list.slice(0, 500);
-    fs.writeFileSync(bookingsFilePath, JSON.stringify(list, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    console.error('Failed to save booking inquiry to disk:', err);
-  }
-}
+export async function saveBookingRecord(booking: BookingInquiry): Promise<void> {
+  const normalized: BookingInquiry = { ...booking, status: booking.status || 'new' };
 
-export function getAllBookings(): BookingInquiry[] {
-  try {
-    if (fs.existsSync(bookingsFilePath)) {
-      const parsed = JSON.parse(fs.readFileSync(bookingsFilePath, 'utf-8'));
-      return Array.isArray(parsed) ? parsed : [];
+  const localList = readLocalBookings().filter((b) => b.id !== normalized.id);
+  localList.unshift(normalized);
+  writeLocalBookings(localList);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseAdminClient();
+      if (supabase) {
+        await supabase
+          .from('bookings')
+          .upsert([toSupabaseBookingRow(normalized)], { onConflict: 'id' });
+      }
+    } catch (err) {
+      console.warn('Supabase booking insert fallback to local:', err);
     }
-  } catch (err) {
-    console.error('Failed to load bookings:', err);
   }
-  return [];
 }
 
-export function updateBookingStatus(id: string, status: BookingStatus): BookingInquiry | null {
-  const list = getAllBookings();
+export async function getAllBookings(): Promise<BookingInquiry[]> {
+  const localBookings = readLocalBookings();
+
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseAdminClient();
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('bookings')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .range(0, 499);
+
+        if (!error && Array.isArray(data)) {
+          if (data.length === 0 && localBookings.length > 0) {
+            const rows = localBookings.map(toSupabaseBookingRow);
+            await supabase.from('bookings').upsert(rows, { onConflict: 'id' });
+            return localBookings;
+          }
+          if (data.length > 0) {
+            const mapped = data.map((row) => fromSupabaseBookingRow(row as SupabaseBookingRow));
+            writeLocalBookings(mapped);
+            return mapped;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Supabase bookings read failed, serving local store:', err);
+    }
+  }
+
+  return localBookings;
+}
+
+export async function syncBookingsToSupabase(): Promise<{
+  ok: boolean;
+  syncedCount: number;
+}> {
+  if (!isSupabaseConfigured()) return { ok: false, syncedCount: 0 };
+  const supabase = getSupabaseAdminClient();
+  if (!supabase) return { ok: false, syncedCount: 0 };
+
+  const localBookings = readLocalBookings();
+  if (localBookings.length === 0) return { ok: true, syncedCount: 0 };
+
+  const { error } = await supabase
+    .from('bookings')
+    .upsert(localBookings.map(toSupabaseBookingRow), { onConflict: 'id' });
+
+  if (error) return { ok: false, syncedCount: 0 };
+  return { ok: true, syncedCount: localBookings.length };
+}
+
+export async function updateBookingStatus(
+  id: string,
+  status: BookingStatus
+): Promise<BookingInquiry | null> {
+  const list = await getAllBookings();
   const idx = list.findIndex((b) => b.id === id);
   if (idx === -1) return null;
-  list[idx] = { ...list[idx], status };
-  fs.writeFileSync(bookingsFilePath, JSON.stringify(list, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  });
-  return list[idx];
+
+  const updated: BookingInquiry = { ...list[idx], status };
+  const nextList = [...list];
+  nextList[idx] = updated;
+  writeLocalBookings(nextList);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseAdminClient();
+      if (supabase) {
+        await supabase.from('bookings').update({ status }).eq('id', id);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return updated;
 }
 
-export function deleteBookingRecord(id: string): boolean {
-  const list = getAllBookings();
+export async function deleteBookingRecord(id: string): Promise<boolean> {
+  const list = await getAllBookings();
   const next = list.filter((b) => b.id !== id);
   if (next.length === list.length) return false;
-  fs.writeFileSync(bookingsFilePath, JSON.stringify(next, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  });
+  writeLocalBookings(next);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseAdminClient();
+      if (supabase) {
+        await supabase.from('bookings').delete().eq('id', id);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
   return true;
 }
 
@@ -205,7 +419,7 @@ export async function sendTelegramNotification(
   booking: BookingInquiry,
   customSettings?: NotificationSettings
 ): Promise<{ success: boolean; details: string }> {
-  const settings = customSettings || getNotificationSettings();
+  const settings = customSettings || (await getNotificationSettings());
   const token = (settings.telegramBotToken || '').trim();
   const chatId = (settings.telegramChatId || '').trim();
 
@@ -322,7 +536,7 @@ export async function sendEmailNotification(
   booking: BookingInquiry,
   customSettings?: NotificationSettings
 ): Promise<{ success: boolean; details: string; recipient: string }> {
-  const settings = customSettings || getNotificationSettings();
+  const settings = customSettings || (await getNotificationSettings());
   const recipient = stripCrlf(
     settings.notificationEmail || 'info@genuineegypte.com, kemethurghada.ag@gmail.com'
   );

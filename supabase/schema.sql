@@ -1,7 +1,9 @@
--- Genuine Egypte Tours & Admin Catalog Schema for Supabase (PostgreSQL)
--- Run this SQL in your Supabase Project -> SQL Editor
--- Follows latest Supabase Security Advisor & RLS best practices.
+-- Genuine Egypte — Production PostgreSQL Schema for Supabase
+-- Run this SQL in Supabase Dashboard -> SQL Editor (before supabase/seed.sql),
+-- or place in supabase/migrations/ when using the Supabase CLI.
+-- Follows latest Supabase Security Advisor & RLS performance best practices.
 
+-- 1. Tours & Excursions Catalog
 create table if not exists public.tours (
   id text primary key,
   slug text not null unique,
@@ -38,8 +40,36 @@ create table if not exists public.tours (
 
 create index if not exists idx_tours_slug on public.tours (slug);
 create index if not exists idx_tours_category on public.tours (category);
+create index if not exists idx_tours_destination on public.tours (destination);
 create index if not exists idx_tours_featured on public.tours (featured);
 
+-- 2. Customer Booking & Custom Itinerary Inquiries
+create table if not exists public.bookings (
+  id text primary key,
+  booking_id text not null,
+  name text not null,
+  email text not null default '',
+  phone text not null default '',
+  tour_title text not null default '',
+  tour_slug text not null default '',
+  preferred_date text not null default 'Flexible',
+  travelers text not null default '2',
+  notes text not null default '',
+  source text not null default 'Website',
+  status text not null default 'new' check (status in ('new', 'contacted', 'confirmed', 'archived')),
+  email_sent boolean not null default false,
+  email_recipient text not null default '',
+  email_details text not null default '',
+  telegram_sent boolean not null default false,
+  telegram_details text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_bookings_status on public.bookings (status);
+create index if not exists idx_bookings_created_at on public.bookings (created_at desc);
+
+-- 3. Server-Only Admin & Site Configuration (credentials, contact details, non-secret alerts)
 create table if not exists public.admin_config (
   key text primary key,
   value jsonb not null,
@@ -65,6 +95,12 @@ create trigger trg_tours_updated_at
   for each row
   execute function public.set_updated_at();
 
+drop trigger if exists trg_bookings_updated_at on public.bookings;
+create trigger trg_bookings_updated_at
+  before update on public.bookings
+  for each row
+  execute function public.set_updated_at();
+
 drop trigger if exists trg_admin_config_updated_at on public.admin_config;
 create trigger trg_admin_config_updated_at
   before update on public.admin_config
@@ -73,14 +109,16 @@ create trigger trg_admin_config_updated_at
 
 -- Enable Row Level Security (RLS) on every exposed table
 alter table public.tours enable row level security;
+alter table public.bookings enable row level security;
 alter table public.admin_config enable row level security;
 
 -- Defense-in-depth privilege hardening:
--- 1) Lock down admin_config completely from anon & authenticated client roles
-revoke all on table public.admin_config from anon, authenticated;
+-- 1) Lock down admin_config and bookings completely from public, anon, and authenticated roles
+revoke all on table public.admin_config from public, anon, authenticated;
+revoke all on table public.bookings from public, anon, authenticated;
 
 -- 2) Allow read-only SELECT on tours for anon/authenticated; block direct client writes
-revoke insert, update, delete, truncate on table public.tours from anon, authenticated;
+revoke insert, update, delete, truncate on table public.tours from public, anon, authenticated;
 grant select on table public.tours to anon, authenticated;
 
 drop policy if exists "Allow public read access to tours" on public.tours;
@@ -90,6 +128,6 @@ create policy "Allow public read access to tours"
   to anon, authenticated
   using (true);
 
--- Note: All admin mutations (INSERT/UPDATE/DELETE) and admin_config reads/writes
--- execute strictly on the Express backend using SUPABASE_SERVICE_ROLE_KEY
--- after verifying the admin Bearer session token. Never expose SUPABASE_SERVICE_ROLE_KEY to the browser.
+-- Note: All admin mutations, customer booking inquiries, and admin_config reads/writes
+-- execute strictly on the Express backend using SUPABASE_SECRET_KEY (sb_secret_...)
+-- or SUPABASE_SERVICE_ROLE_KEY. Never expose secret keys to the browser.

@@ -338,6 +338,54 @@ export async function verifyAdminLogin(password: string): Promise<
   return { ok: false, status: 401, error: 'Invalid admin password.' };
 }
 
+export async function changeClaimedAdminPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  if (getEnvAdminPassword()) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Admin password is controlled by ADMIN_PASSWORD in Settings -> Secrets.',
+    };
+  }
+
+  if (typeof currentPassword !== 'string' || !currentPassword.trim()) {
+    return { ok: false, status: 400, error: 'Current password is required.' };
+  }
+  if (typeof newPassword !== 'string') {
+    return { ok: false, status: 400, error: 'New password is required.' };
+  }
+  const trimmedNew = newPassword.trim();
+  if (trimmedNew.length < 8 || trimmedNew.length > 256) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'New password must be between 8 and 256 characters long.',
+    };
+  }
+
+  const claimed = await readClaimedCredential();
+  if (!claimed) {
+    return { ok: false, status: 409, error: 'No local admin credential exists yet.' };
+  }
+
+  const candidate = hashPasswordScrypt(currentPassword.trim(), claimed.salt);
+  const bufA = Buffer.from(candidate.passwordHash, 'hex');
+  const bufB = Buffer.from(claimed.passwordHash, 'hex');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return { ok: false, status: 401, error: 'Current password is incorrect.' };
+  }
+
+  const { salt, passwordHash } = hashPasswordScrypt(trimmedNew);
+  await writeClaimedCredential({
+    salt,
+    passwordHash,
+    claimedAt: new Date().toISOString(),
+  });
+  return { ok: true };
+}
+
 export function requireAdminAuth(req: AdminRequest, res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {

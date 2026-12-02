@@ -8,7 +8,12 @@ import {
   type TourItineraryItem,
   type TransferVehicleOption,
 } from '../src/data/tours.ts';
-import { getSupabaseAdminClient, isSupabaseConfigured } from './supabaseClient.ts';
+import {
+  getSupabaseAdminClient,
+  getSupabaseConfigInfo,
+  isSupabaseConfigured,
+  type SupabaseKeyFormat,
+} from './supabaseClient.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -386,22 +391,31 @@ export interface SupabaseSyncStatus {
   configured: boolean;
   connected: boolean;
   storageMode: 'supabase' | 'local';
+  keyFormat: SupabaseKeyFormat;
+  invalidKeyReason?: string;
   supabaseCount: number | null;
+  bookingsCount: number | null;
+  siteSettingsSynced: boolean;
   localCount: number;
   errorMessage?: string;
 }
 
 export async function getSupabaseStatus(): Promise<SupabaseSyncStatus> {
   const localTours = readLocalTours();
-  const configured = isSupabaseConfigured();
+  const configInfo = getSupabaseConfigInfo();
 
-  if (!configured) {
+  if (!configInfo.configured) {
     return {
       configured: false,
       connected: false,
       storageMode: 'local',
+      keyFormat: configInfo.keyFormat,
+      invalidKeyReason: configInfo.invalidReason,
       supabaseCount: null,
+      bookingsCount: null,
+      siteSettingsSynced: false,
       localCount: localTours.length,
+      errorMessage: configInfo.invalidReason,
     };
   }
 
@@ -412,23 +426,32 @@ export async function getSupabaseStatus(): Promise<SupabaseSyncStatus> {
         configured: false,
         connected: false,
         storageMode: 'local',
+        keyFormat: configInfo.keyFormat,
+        invalidKeyReason: configInfo.invalidReason,
         supabaseCount: null,
+        bookingsCount: null,
+        siteSettingsSynced: false,
         localCount: localTours.length,
       };
     }
 
-    const { count, error } = await supabase
-      .from('tours')
-      .select('id', { count: 'exact', head: true });
+    const [toursRes, bookingsRes, settingsRes] = await Promise.all([
+      supabase.from('tours').select('id', { count: 'exact', head: true }),
+      supabase.from('bookings').select('id', { count: 'exact', head: true }),
+      supabase.from('admin_config').select('key').eq('key', 'site_settings').maybeSingle(),
+    ]);
 
-    if (error) {
+    if (toursRes.error) {
       return {
         configured: true,
         connected: false,
         storageMode: 'local',
+        keyFormat: configInfo.keyFormat,
         supabaseCount: null,
+        bookingsCount: null,
+        siteSettingsSynced: false,
         localCount: localTours.length,
-        errorMessage: error.message,
+        errorMessage: toursRes.error.message,
       };
     }
 
@@ -436,7 +459,10 @@ export async function getSupabaseStatus(): Promise<SupabaseSyncStatus> {
       configured: true,
       connected: true,
       storageMode: 'supabase',
-      supabaseCount: count ?? 0,
+      keyFormat: configInfo.keyFormat,
+      supabaseCount: toursRes.count ?? 0,
+      bookingsCount: bookingsRes.error ? null : bookingsRes.count ?? 0,
+      siteSettingsSynced: Boolean(!settingsRes.error && settingsRes.data?.key),
       localCount: localTours.length,
     };
   } catch (err: any) {
@@ -444,7 +470,10 @@ export async function getSupabaseStatus(): Promise<SupabaseSyncStatus> {
       configured: true,
       connected: false,
       storageMode: 'local',
+      keyFormat: configInfo.keyFormat,
       supabaseCount: null,
+      bookingsCount: null,
+      siteSettingsSynced: false,
       localCount: localTours.length,
       errorMessage: err?.message || 'Unable to query Supabase.',
     };
@@ -498,21 +527,42 @@ export async function getAllStoredTours(): Promise<{
     try {
       const supabase = getSupabaseAdminClient();
       if (supabase) {
-        const { data, error } = await supabase
-          .from('tours')
-          .select('*')
-          .order('id', { ascending: true })
-          .range(0, 4999);
+        // Paginate in 1000-row slices to stay resilient against PostgREST max_rows defaults
+        const pageSize = 1000;
+        const allRows: SupabaseTourRow[] = [];
+        let offset = 0;
+        let queryError: unknown = null;
 
-        if (!error && Array.isArray(data)) {
+        while (true) {
+          const { data, error } = await supabase
+            .from('tours')
+            .select('*')
+            .order('id', { ascending: true })
+            .range(offset, offset + pageSize - 1);
+
+          if (error) {
+            queryError = error;
+            break;
+          }
+          if (!Array.isArray(data) || data.length === 0) {
+            break;
+          }
+          allRows.push(...(data as SupabaseTourRow[]));
+          if (data.length < pageSize) {
+            break;
+          }
+          offset += pageSize;
+        }
+
+        if (!queryError) {
           // Auto-seed existing website catalog on first run when Supabase table is empty
-          if (data.length === 0 && localTours.length > 0) {
+          if (allRows.length === 0 && localTours.length > 0) {
             const syncRes = await syncAllToursToSupabase(localTours);
             if (syncRes.ok) {
               return { tours: localTours, storageMode: 'supabase' };
             }
-          } else if (data.length > 0) {
-            const mapped = data.map((row) => fromSupabaseRow(row as SupabaseTourRow));
+          } else if (allRows.length > 0) {
+            const mapped = allRows.map(fromSupabaseRow);
             writeLocalTours(mapped);
             return { tours: mapped, storageMode: 'supabase' };
           }

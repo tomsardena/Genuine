@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import {
+  changeClaimedAdminPassword,
   checkAuthRateLimit,
   claimFirstRunAdminPassword,
   clearAuthFailures,
@@ -30,6 +31,7 @@ import {
   saveNotificationSettings,
   sendEmailNotification,
   sendTelegramNotification,
+  syncBookingsToSupabase,
   testTelegramBot,
   updateBookingStatus,
   type BookingStatus,
@@ -38,7 +40,7 @@ import {
   getStoredSiteSettings,
   saveStoredSiteSettings,
 } from './server/siteSettingsStore.ts';
-import { isSupabaseConfigured } from './server/supabaseClient.ts';
+import { getSupabaseConfigInfo, isSupabaseConfigured } from './server/supabaseClient.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1227,7 +1229,7 @@ app.post('/api/inquiries', async (req, res) => {
       telegramDetails: telegramResult.details,
     };
 
-    saveBookingRecord(recorded);
+    await saveBookingRecord(recorded);
     console.log(`[PROPOSAL INQUIRY LOGGED] #${bookingId} for "${newInquiry.tourTitle}"`);
 
     return res.json({
@@ -1241,33 +1243,38 @@ app.post('/api/inquiries', async (req, res) => {
   }
 });
 
-app.get('/api/bookings', requireAdminAuth, (_req, res) => {
-  const bookings = getAllBookings();
-  return res.json({ success: true, bookings });
+app.get('/api/bookings', requireAdminAuth, async (_req, res) => {
+  try {
+    const bookings = await getAllBookings();
+    return res.json({ success: true, bookings });
+  } catch (err: any) {
+    console.error('Error fetching bookings:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load bookings.' });
+  }
 });
 
-app.patch('/api/admin/bookings/:id', requireAdminAuth, (req, res) => {
+app.patch('/api/admin/bookings/:id', requireAdminAuth, async (req, res) => {
   const status = req.body?.status;
   if (status !== 'new' && status !== 'contacted' && status !== 'confirmed' && status !== 'archived') {
     return res.status(400).json({ success: false, error: 'Invalid booking status.' });
   }
-  const updated = updateBookingStatus(req.params.id, status);
+  const updated = await updateBookingStatus(req.params.id, status);
   if (!updated) {
     return res.status(404).json({ success: false, error: 'Booking inquiry not found.' });
   }
   return res.json({ success: true, booking: updated });
 });
 
-app.delete('/api/admin/bookings/:id', requireAdminAuth, (req, res) => {
-  const deleted = deleteBookingRecord(req.params.id);
+app.delete('/api/admin/bookings/:id', requireAdminAuth, async (req, res) => {
+  const deleted = await deleteBookingRecord(req.params.id);
   if (!deleted) {
     return res.status(404).json({ success: false, error: 'Booking inquiry not found.' });
   }
   return res.json({ success: true, deletedId: req.params.id });
 });
 
-app.get('/api/notifications/settings', requireAdminAuth, (_req, res) => {
-  const s = getNotificationSettings();
+app.get('/api/notifications/settings', requireAdminAuth, async (_req, res) => {
+  const s = await getNotificationSettings();
   return res.json({
     notificationEmail: s.notificationEmail || '',
     telegramChatId: s.telegramChatId || '',
@@ -1280,9 +1287,9 @@ app.get('/api/notifications/settings', requireAdminAuth, (_req, res) => {
   });
 });
 
-app.post('/api/notifications/settings', requireAdminAuth, (req, res) => {
+app.post('/api/notifications/settings', requireAdminAuth, async (req, res) => {
   const body = (req.body && typeof req.body === 'object') ? req.body : {};
-  const saved = saveNotificationSettings({
+  const saved = await saveNotificationSettings({
     notificationEmail: typeof body.notificationEmail === 'string' ? body.notificationEmail : undefined,
     telegramChatId: typeof body.telegramChatId === 'string' ? body.telegramChatId : undefined,
     smtpHost: typeof body.smtpHost === 'string' ? body.smtpHost : undefined,
@@ -1310,7 +1317,7 @@ app.post('/api/notifications/settings', requireAdminAuth, (req, res) => {
 
 app.post('/api/notifications/test-telegram', requireAdminAuth, async (req, res) => {
   const body = (req.body && typeof req.body === 'object') ? req.body : {};
-  const current = getNotificationSettings();
+  const current = await getNotificationSettings();
   const token =
     typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()
       ? body.telegramBotToken.trim()
@@ -1324,8 +1331,13 @@ app.post('/api/notifications/test-telegram', requireAdminAuth, async (req, res) 
   return res.status(result.success ? 200 : 400).json(result);
 });
 
-app.get('/api/admin/system-status', requireAdminAuth, (_req, res) => {
-  const notif = getNotificationSettings();
+app.get('/api/admin/system-status', requireAdminAuth, async (_req, res) => {
+  const [notif, supabaseStatus] = await Promise.all([
+    getNotificationSettings(),
+    getSupabaseStatus(),
+  ]);
+  const sbConfig = getSupabaseConfigInfo();
+
   return res.json({
     success: true,
     status: {
@@ -1333,10 +1345,13 @@ app.get('/api/admin/system-status', requireAdminAuth, (_req, res) => {
       geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
       adminPasswordSecretSet: Boolean((process.env.ADMIN_PASSWORD || '').trim()),
       adminSessionSecretSet: Boolean((process.env.ADMIN_SESSION_SECRET || '').trim()),
-      supabaseConfigured: isSupabaseConfigured(),
+      supabaseConfigured: sbConfig.configured,
+      supabaseKeyFormat: sbConfig.keyFormat,
+      supabaseInvalidReason: sbConfig.invalidReason,
       telegramConfigured: Boolean(notif.telegramBotToken && notif.telegramChatId),
       smtpConfigured: Boolean(notif.smtpHost && notif.smtpUser && notif.smtpPass),
     },
+    supabaseStatus,
   });
 });
 
@@ -1414,6 +1429,21 @@ app.post('/api/admin/auth/login', async (req, res) => {
   } catch (err: any) {
     console.error('Error signing in admin:', err);
     return res.status(500).json({ success: false, error: 'Failed to verify admin password.' });
+  }
+});
+
+app.post('/api/admin/auth/change-password', requireAdminAuth, async (req, res) => {
+  try {
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const result = await changeClaimedAdminPassword(currentPassword, newPassword);
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    return res.json({ success: true, message: 'Admin password updated successfully.' });
+  } catch (err: any) {
+    console.error('Error rotating admin password:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update admin password.' });
   }
 });
 
@@ -1505,10 +1535,17 @@ app.post('/api/admin/tours/sync-supabase', requireAdminAuth, async (_req, res) =
     if (!result.ok) {
       return res.status(400).json({ success: false, error: result.error || 'Supabase sync failed.' });
     }
+    // Also mirror local bookings and site settings into Supabase cleanly
+    const [bookingsSync, currentSiteSettings] = await Promise.all([
+      syncBookingsToSupabase(),
+      getStoredSiteSettings(),
+    ]);
+    await saveStoredSiteSettings(currentSiteSettings as unknown as Record<string, unknown>);
     const supabaseStatus = await getSupabaseStatus();
     return res.json({
       success: true,
       syncedCount: result.syncedCount,
+      syncedBookingsCount: bookingsSync.syncedCount,
       supabaseStatus,
     });
   } catch (err: any) {
@@ -1524,6 +1561,19 @@ app.get('/api/admin/supabase-schema', requireAdminAuth, (_req, res) => {
     return res.json({ success: true, sql });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: 'Failed to read Supabase schema.' });
+  }
+});
+
+app.get('/api/admin/supabase-seed', requireAdminAuth, (_req, res) => {
+  try {
+    const seedPath = path.join(__dirname, 'supabase', 'seed.sql');
+    if (!fs.existsSync(seedPath)) {
+      return res.status(404).json({ success: false, error: 'supabase/seed.sql not found.' });
+    }
+    const sql = fs.readFileSync(seedPath, 'utf8');
+    return res.json({ success: true, sql, bytes: Buffer.byteLength(sql, 'utf8') });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: 'Failed to read Supabase seed SQL.' });
   }
 });
 

@@ -34,6 +34,7 @@ import {
   Calendar,
   Users,
   Save,
+  Download,
 } from 'lucide-react';
 import type { TourItem } from '../data/tours';
 import { normalizeWhatsAppDigits } from '../data/siteSettings';
@@ -46,7 +47,11 @@ interface SupabaseStatusInfo {
   configured: boolean;
   connected: boolean;
   storageMode: 'supabase' | 'local';
+  keyFormat?: 'sb_secret' | 'service_role_jwt' | 'legacy_secret' | 'none';
+  invalidKeyReason?: string;
   supabaseCount: number | null;
+  bookingsCount?: number | null;
+  siteSettingsSynced?: boolean;
   localCount: number;
   errorMessage?: string;
 }
@@ -90,6 +95,8 @@ interface SystemStatusInfo {
   adminPasswordSecretSet: boolean;
   adminSessionSecretSet: boolean;
   supabaseConfigured: boolean;
+  supabaseKeyFormat?: 'sb_secret' | 'service_role_jwt' | 'legacy_secret' | 'none';
+  supabaseInvalidReason?: string | null;
   telegramConfigured: boolean;
   smtpConfigured: boolean;
 }
@@ -179,12 +186,23 @@ export const AdminPage: React.FC = () => {
   const [savingNotif, setSavingNotif] = useState(false);
   const [testingTelegram, setTestingTelegram] = useState(false);
 
-  // System & Supabase schema state
+  // System & Supabase schema / seed state
   const [systemStatus, setSystemStatus] = useState<SystemStatusInfo | null>(null);
   const [schemaSql, setSchemaSql] = useState<string>('');
   const [schemaCopied, setSchemaCopied] = useState(false);
+  const [seedSql, setSeedSql] = useState<string>('');
+  const [seedBytes, setSeedBytes] = useState<number>(0);
+  const [seedLoading, setSeedLoading] = useState(false);
+  const [seedCopied, setSeedCopied] = useState(false);
   const [syncingSupabase, setSyncingSupabase] = useState(false);
+  const [pullingSupabase, setPullingSupabase] = useState(false);
   const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
+
+  // Admin password rotation state (claimed mode)
+  const [currentPwInput, setCurrentPwInput] = useState('');
+  const [newPwInput, setNewPwInput] = useState('');
+  const [confirmNewPwInput, setConfirmNewPwInput] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
 
   // Catalog filters & pagination
   const [searchQuery, setSearchQuery] = useState('');
@@ -701,10 +719,48 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const loadSeedSql = useCallback(
+    async (authToken: string): Promise<string | null> => {
+      if (seedSql) return seedSql;
+      setSeedLoading(true);
+      try {
+        const res = await fetch('/api/admin/supabase-seed', {
+          headers: { Authorization: `Bearer ${authToken}` },
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return null;
+        }
+        const data = await res.json();
+        if (res.ok && data?.success && typeof data.sql === 'string') {
+          setSeedSql(data.sql);
+          setSeedBytes(Number(data.bytes) || data.sql.length);
+          return data.sql as string;
+        }
+        showToast('error', data?.error || 'Could not load supabase/seed.sql.');
+        return null;
+      } catch {
+        showToast('error', 'Network error loading supabase/seed.sql.');
+        return null;
+      } finally {
+        setSeedLoading(false);
+      }
+    },
+    [handleUnauthorized, seedSql, showToast]
+  );
+
+  useEffect(() => {
+    if (activeTab === 'system' && token && !seedSql && !seedLoading) {
+      void loadSeedSql(token);
+    }
+  }, [activeTab, token, seedSql, seedLoading, loadSeedSql]);
+
   const openSupabaseModal = async () => {
     setSupabaseModalOpen(true);
-    if (token && !schemaSql) {
-      void loadSystemStatusAndSchema(token);
+    if (token) {
+      if (!schemaSql) void loadSystemStatusAndSchema(token);
+      if (!seedSql && !seedLoading) void loadSeedSql(token);
     }
   };
 
@@ -728,13 +784,50 @@ export const AdminPage: React.FC = () => {
       if (data.supabaseStatus) {
         setSupabaseStatus(data.supabaseStatus as SupabaseStatusInfo);
       }
-      showToast('success', `Synced ${data.syncedCount} tours to Supabase.`);
+      const syncedBookings = Number(data.syncedBookingsCount) || 0;
+      showToast(
+        'success',
+        syncedBookings > 0
+          ? `Synced ${data.syncedCount} tours, ${syncedBookings} inquiries & site settings to Supabase.`
+          : `Synced ${data.syncedCount} tours & site settings to Supabase.`
+      );
       void refreshTours();
     } catch {
       showToast('error', 'Network error syncing to Supabase.');
     } finally {
       setSyncingSupabase(false);
     }
+  };
+
+  const handlePullFromSupabase = async () => {
+    if (!token) return;
+    setPullingSupabase(true);
+    try {
+      await Promise.all([
+        loadAdminCatalog(token),
+        loadBookings(token),
+        loadSystemStatusAndSchema(token),
+      ]);
+      void refreshTours();
+      showToast('success', 'Refreshed live tours, inquiries, and settings from database.');
+    } catch {
+      showToast('error', 'Could not refresh live catalog from Supabase.');
+    } finally {
+      setPullingSupabase(false);
+    }
+  };
+
+  const handleDownloadSql = (filename: string, content: string) => {
+    if (!content) return;
+    const blob = new Blob([content], { type: 'text/sql;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handleCopySchema = async () => {
@@ -745,6 +838,74 @@ export const AdminPage: React.FC = () => {
       setTimeout(() => setSchemaCopied(false), 2000);
     } catch {
       showToast('error', 'Could not copy SQL to clipboard.');
+    }
+  };
+
+  const handleCopySeed = async () => {
+    if (!token) return;
+    const sql = seedSql || (await loadSeedSql(token));
+    if (!sql) return;
+    try {
+      await navigator.clipboard.writeText(sql);
+      setSeedCopied(true);
+      setTimeout(() => setSeedCopied(false), 2000);
+      showToast('success', 'Copied complete supabase/seed.sql (all tours + defaults).');
+    } catch {
+      showToast('error', 'Could not copy seed.sql to clipboard.');
+    }
+  };
+
+  const handleDownloadSeed = async () => {
+    if (!token) return;
+    const sql = seedSql || (await loadSeedSql(token));
+    if (sql) handleDownloadSql('seed.sql', sql);
+  };
+
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    if (!currentPwInput.trim()) {
+      showToast('error', 'Enter your current admin password.');
+      return;
+    }
+    if (newPwInput.trim().length < 8) {
+      showToast('error', 'New password must be at least 8 characters.');
+      return;
+    }
+    if (newPwInput !== confirmNewPwInput) {
+      showToast('error', 'New passwords do not match.');
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      const res = await fetch('/api/admin/auth/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: currentPwInput,
+          newPassword: newPwInput,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        showToast('error', data?.error || 'Could not update admin password.');
+        return;
+      }
+      setCurrentPwInput('');
+      setNewPwInput('');
+      setConfirmNewPwInput('');
+      showToast('success', 'Admin password updated and hashed securely.');
+    } catch {
+      showToast('error', 'Network error updating admin password.');
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -1107,10 +1268,11 @@ export const AdminPage: React.FC = () => {
       purpose: 'Keeps admin Bearer sessions valid across server restarts.',
     },
     {
-      name: 'SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY',
+      name: 'SUPABASE_URL & SUPABASE_SECRET_KEY',
       scope: 'Database',
       configured: Boolean(systemStatus?.supabaseConfigured),
-      purpose: 'Persists catalog, admin auth, and site settings in Supabase PostgreSQL.',
+      purpose:
+        'Connects Supabase PostgreSQL using sb_secret_... (or legacy SUPABASE_SERVICE_ROLE_KEY) for tours, bookings & admin settings.',
     },
     {
       name: 'TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID',
@@ -2156,77 +2318,203 @@ export const AdminPage: React.FC = () => {
         {/* TAB 4: DATABASE & PRODUCTION READINESS */}
         {activeTab === 'system' && (
           <div className="pt-4 grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-            <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 sm:p-6 space-y-4">
-              <div className="border-b border-stone-100 dark:border-stone-800 pb-3 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-lg font-serif font-bold text-stone-900 dark:text-stone-100">
-                    Production Secrets Readiness
-                  </h2>
-                  <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-                    Add missing variables under Settings &rarr; Secrets (never prefix server secrets with VITE_).
-                  </p>
+            <div className="space-y-6">
+              <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 sm:p-6 space-y-4">
+                <div className="border-b border-stone-100 dark:border-stone-800 pb-3 flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-serif font-bold text-stone-900 dark:text-stone-100">
+                      Production Secrets Readiness
+                    </h2>
+                    <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                      Add server variables under Settings &rarr; Secrets (never prefix server secrets with VITE_).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => token && void loadSystemStatusAndSchema(token)}
+                    className="min-h-[36px] px-3 rounded-lg border border-stone-200 dark:border-stone-700 text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Recheck</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void loadSystemStatusAndSchema(token)}
-                  className="min-h-[36px] px-3 rounded-lg border border-stone-200 dark:border-stone-700 text-xs font-medium inline-flex items-center gap-1.5"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Recheck</span>
-                </button>
+
+                {systemStatus?.supabaseInvalidReason && (
+                  <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{systemStatus.supabaseInvalidReason}</span>
+                  </div>
+                )}
+
+                <div className="divide-y divide-stone-100 dark:divide-stone-800">
+                  {secretChecklist.map((item) => (
+                    <div key={item.name} className="py-3 flex items-start justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-stone-900 dark:text-stone-100">
+                            {item.name}
+                          </span>
+                          <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-400">
+                            {item.scope}
+                          </span>
+                        </div>
+                        <p className="text-xs text-stone-500 dark:text-stone-400">{item.purpose}</p>
+                      </div>
+                      <span
+                        className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
+                          item.configured
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                            : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
+                        }`}
+                      >
+                        {item.configured ? 'Configured' : 'Not Set'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
 
-              <div className="divide-y divide-stone-100 dark:divide-stone-800">
-                {secretChecklist.map((item) => (
-                  <div key={item.name} className="py-3 flex items-start justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-stone-900 dark:text-stone-100">
-                          {item.name}
-                        </span>
-                        <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-400">
-                          {item.scope}
-                        </span>
-                      </div>
-                      <p className="text-xs text-stone-500 dark:text-stone-400">{item.purpose}</p>
-                    </div>
-                    <span
-                      className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
-                        item.configured
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
-                          : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
-                      }`}
-                    >
-                      {item.configured ? 'Configured' : 'Not Set'}
-                    </span>
+              {/* Admin Password Security Card */}
+              <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 sm:p-6 space-y-4">
+                <div className="border-b border-stone-100 dark:border-stone-800 pb-3 flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-serif font-bold text-stone-900 dark:text-stone-100">
+                      Admin Access Security
+                    </h2>
+                    <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                      {authMode === 'env'
+                        ? 'Authenticated via ADMIN_PASSWORD environment secret (scrypt-verified).'
+                        : 'Rotate your claimed admin password (stored as a salted scrypt hash).'}
+                    </p>
                   </div>
-                ))}
+                  <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+                </div>
+
+                {authMode === 'env' ? (
+                  <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">
+                    Your dashboard password is currently controlled by the <code className="font-mono text-amber-700 dark:text-amber-400">ADMIN_PASSWORD</code> environment secret. To change it, update <code className="font-mono">ADMIN_PASSWORD</code> in Settings &rarr; Secrets and restart the server.
+                  </p>
+                ) : (
+                  <form onSubmit={(e) => void handleChangeAdminPassword(e)} className="space-y-3 text-xs">
+                    <div>
+                      <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
+                        Current Password
+                      </label>
+                      <input
+                        type="password"
+                        value={currentPwInput}
+                        onChange={(e) => setCurrentPwInput(e.target.value)}
+                        autoComplete="current-password"
+                        className="w-full min-h-[40px] px-3 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-sm"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
+                          New Password (min 8 chars)
+                        </label>
+                        <input
+                          type="password"
+                          value={newPwInput}
+                          onChange={(e) => setNewPwInput(e.target.value)}
+                          autoComplete="new-password"
+                          className="w-full min-h-[40px] px-3 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
+                          Confirm New Password
+                        </label>
+                        <input
+                          type="password"
+                          value={confirmNewPwInput}
+                          onChange={(e) => setConfirmNewPwInput(e.target.value)}
+                          autoComplete="new-password"
+                          className="w-full min-h-[40px] px-3 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-sm"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={changingPassword}
+                      className="min-h-[40px] px-4 rounded-lg bg-stone-900 hover:bg-stone-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>{changingPassword ? 'Updating...' : 'Update Admin Password'}</span>
+                    </button>
+                  </form>
+                )}
               </div>
             </div>
 
-            <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 sm:p-6 space-y-4">
-              <div className="border-b border-stone-100 dark:border-stone-800 pb-3 flex items-center justify-between gap-2">
+            <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 sm:p-6 space-y-5">
+              <div className="border-b border-stone-100 dark:border-stone-800 pb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-serif font-bold text-stone-900 dark:text-stone-100">
-                    Supabase Database &amp; Schema
+                    Supabase PostgreSQL &amp; Seed Files
                   </h2>
                   <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
                     {supabaseStatus?.connected
-                      ? `Connected · ${supabaseStatus.supabaseCount ?? 0} rows in public.tours`
+                      ? `Connected · ${supabaseStatus.supabaseCount ?? 0} tours · ${supabaseStatus.bookingsCount ?? 0} bookings`
                       : supabaseStatus?.configured
-                        ? 'Credentials present — run schema SQL & sync catalog'
+                        ? 'Credentials present — run schema SQL & seed/sync catalog'
                         : 'Using local JSON store fallback'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={syncingSupabase}
-                  onClick={() => void handleSyncToSupabase()}
-                  className="min-h-[38px] px-3.5 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncingSupabase ? 'animate-spin' : ''}`} />
-                  <span>{syncingSupabase ? 'Syncing...' : `Sync ${adminTours.length} Tours`}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={pullingSupabase}
+                    onClick={() => void handlePullFromSupabase()}
+                    className="min-h-[38px] px-3 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium inline-flex items-center gap-1.5 hover:border-amber-600 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${pullingSupabase ? 'animate-spin' : ''}`} />
+                    <span>{pullingSupabase ? 'Refreshing...' : 'Pull Live Data'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingSupabase}
+                    onClick={() => void handleSyncToSupabase()}
+                    className="min-h-[38px] px-3.5 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    <Database className="w-3.5 h-3.5" />
+                    <span>{syncingSupabase ? 'Syncing...' : `Sync All (${adminTours.length})`}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Supabase Live Table Metrics */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950/60 p-2.5">
+                  <p className="text-[10px] uppercase tracking-wider text-stone-500">Auth Key</p>
+                  <p className="font-mono font-semibold text-stone-900 dark:text-stone-100 mt-0.5">
+                    {supabaseStatus?.keyFormat === 'sb_secret'
+                      ? 'sb_secret_...'
+                      : supabaseStatus?.keyFormat === 'service_role_jwt'
+                        ? 'service_role JWT'
+                        : supabaseStatus?.configured
+                          ? 'Configured'
+                          : 'Not Set'}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950/60 p-2.5">
+                  <p className="text-[10px] uppercase tracking-wider text-stone-500">public.tours</p>
+                  <p className="font-semibold tabular-nums text-stone-900 dark:text-stone-100 mt-0.5">
+                    {supabaseStatus?.supabaseCount ?? '—'} rows
+                  </p>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950/60 p-2.5">
+                  <p className="text-[10px] uppercase tracking-wider text-stone-500">public.bookings</p>
+                  <p className="font-semibold tabular-nums text-stone-900 dark:text-stone-100 mt-0.5">
+                    {supabaseStatus?.bookingsCount ?? '—'} rows
+                  </p>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950/60 p-2.5">
+                  <p className="text-[10px] uppercase tracking-wider text-stone-500">site_settings</p>
+                  <p className="font-semibold text-stone-900 dark:text-stone-100 mt-0.5">
+                    {supabaseStatus?.siteSettingsSynced ? 'Synced' : 'Local Default'}
+                  </p>
+                </div>
               </div>
 
               {supabaseStatus?.errorMessage && (
@@ -2235,22 +2523,78 @@ export const AdminPage: React.FC = () => {
                 </div>
               )}
 
+              {/* Schema SQL */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                    supabase/schema.sql
+                    1. supabase/schema.sql (Tables, RLS &amp; Indexes)
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopySchema()}
-                    className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600"
-                  >
-                    {schemaCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{schemaCopied ? 'Copied' : 'Copy SQL'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!schemaSql}
+                      onClick={() => handleDownloadSql('schema.sql', schemaSql)}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!schemaSql}
+                      onClick={() => void handleCopySchema()}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600 disabled:opacity-50"
+                    >
+                      {schemaCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{schemaCopied ? 'Copied' : 'Copy SQL'}</span>
+                    </button>
+                  </div>
                 </div>
-                <pre className="max-h-72 overflow-auto rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-950 text-stone-200 p-3.5 text-[11px] leading-relaxed font-mono">
+                <pre className="max-h-56 overflow-auto rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-950 text-stone-200 p-3.5 text-[11px] leading-relaxed font-mono">
                   {schemaSql || 'Loading SQL schema...'}
+                </pre>
+              </div>
+
+              {/* Complete Seed SQL */}
+              <div className="space-y-2 pt-2 border-t border-stone-100 dark:border-stone-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-semibold uppercase tracking-wider text-stone-500 block">
+                      2. supabase/seed.sql (All {adminTours.length} Tours &amp; Config)
+                    </span>
+                    <span className="text-[11px] text-stone-500">
+                      {seedBytes > 0
+                        ? `${(seedBytes / (1024 * 1024)).toFixed(2)} MB idempotent PostgreSQL seed`
+                        : 'Transactional upsert for SQL Editor or supabase db reset'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={seedLoading}
+                      onClick={() => void handleDownloadSeed()}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 dark:bg-stone-800 dark:hover:bg-stone-700 text-white text-xs font-medium disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download seed.sql</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={seedLoading}
+                      onClick={() => void handleCopySeed()}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600 disabled:opacity-50"
+                    >
+                      {seedCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{seedCopied ? 'Copied' : 'Copy Full seed.sql'}</span>
+                    </button>
+                  </div>
+                </div>
+                <pre className="max-h-48 overflow-auto rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-950 text-stone-200 p-3.5 text-[11px] leading-relaxed font-mono">
+                  {seedLoading
+                    ? 'Loading supabase/seed.sql...'
+                    : seedSql
+                      ? `${seedSql.split('\n').slice(0, 60).join('\n')}\n\n-- ... preview truncated (use Download or Copy Full seed.sql for all ${adminTours.length} tours)`
+                      : 'Click Download or Copy Full seed.sql to load.'}
                 </pre>
               </div>
             </div>
@@ -2407,12 +2751,22 @@ export const AdminPage: React.FC = () => {
                   <span className="tabular-nums font-medium">{supabaseStatus?.localCount ?? adminTours.length}</span>
                 </div>
                 {supabaseStatus?.configured && (
-                  <div className="flex items-center justify-between text-xs text-stone-600 dark:text-stone-400">
-                    <span>Catalog items in Supabase</span>
-                    <span className="tabular-nums font-medium">
-                      {supabaseStatus.supabaseCount !== null ? supabaseStatus.supabaseCount : 'Unavailable'}
-                    </span>
-                  </div>
+                  <>
+                    <div className="flex items-center justify-between text-xs text-stone-600 dark:text-stone-400">
+                      <span>Tours in Supabase (public.tours)</span>
+                      <span className="tabular-nums font-medium">
+                        {supabaseStatus.supabaseCount !== null ? supabaseStatus.supabaseCount : 'Unavailable'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-stone-600 dark:text-stone-400">
+                      <span>Inquiries in Supabase (public.bookings)</span>
+                      <span className="tabular-nums font-medium">
+                        {supabaseStatus.bookingsCount !== null && supabaseStatus.bookingsCount !== undefined
+                          ? supabaseStatus.bookingsCount
+                          : 'Unavailable'}
+                      </span>
+                    </div>
+                  </>
                 )}
                 {supabaseStatus?.errorMessage && (
                   <p className="text-xs text-amber-700 dark:text-amber-400 pt-1">
@@ -2428,31 +2782,53 @@ export const AdminPage: React.FC = () => {
                 <ol className="list-decimal list-inside space-y-1.5 text-xs text-stone-600 dark:text-stone-400">
                   <li>
                     Add <code className="font-mono text-amber-700 dark:text-amber-400">SUPABASE_URL</code>,{' '}
-                    <code className="font-mono text-amber-700 dark:text-amber-400">SUPABASE_SERVICE_ROLE_KEY</code>, and{' '}
+                    <code className="font-mono text-amber-700 dark:text-amber-400">SUPABASE_SECRET_KEY</code> (or{' '}
+                    <code className="font-mono text-amber-700 dark:text-amber-400">SUPABASE_SERVICE_ROLE_KEY</code>), and{' '}
                     <code className="font-mono text-amber-700 dark:text-amber-400">ADMIN_PASSWORD</code> in AI Studio Settings &rarr; Secrets.
                   </li>
                   <li>
-                    Open your Supabase Dashboard &rarr; SQL Editor and run the schema below to create <code className="font-mono">public.tours</code> and <code className="font-mono">public.admin_config</code>.
+                    Open your Supabase Dashboard &rarr; SQL Editor and run <code className="font-mono">schema.sql</code> to create <code className="font-mono">public.tours</code>, <code className="font-mono">public.bookings</code>, and <code className="font-mono">public.admin_config</code> with RLS enabled.
                   </li>
                   <li>
-                    Click <strong>Sync All {adminTours.length} Tours to Supabase</strong> below to seed or update all website products.
+                    Run <code className="font-mono">seed.sql</code> in SQL Editor OR click <strong>Sync All Data to Supabase</strong> below to seed all {adminTours.length} tours, inquiries, and site settings.
                   </li>
                 </ol>
               </div>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wider text-stone-500">
                     supabase/schema.sql
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopySchema()}
-                    className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600"
-                  >
-                    {schemaCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{schemaCopied ? 'Copied' : 'Copy SQL'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!schemaSql}
+                      onClick={() => handleDownloadSql('schema.sql', schemaSql)}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>schema.sql</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={seedLoading}
+                      onClick={() => void handleDownloadSeed()}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>seed.sql ({adminTours.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!schemaSql}
+                      onClick={() => void handleCopySchema()}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-amber-600 disabled:opacity-50"
+                    >
+                      {schemaCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{schemaCopied ? 'Copied' : 'Copy Schema'}</span>
+                    </button>
+                  </div>
                 </div>
                 <pre className="max-h-56 overflow-auto rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-950 text-stone-200 p-3.5 text-[11px] leading-relaxed font-mono">
                   {schemaSql || 'Loading SQL schema...'}
@@ -2468,19 +2844,30 @@ export const AdminPage: React.FC = () => {
               >
                 Close
               </button>
-              <button
-                type="button"
-                disabled={syncingSupabase}
-                onClick={() => void handleSyncToSupabase()}
-                className="min-h-[40px] px-4 inline-flex items-center gap-2 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-xs sm:text-sm font-semibold disabled:opacity-60"
-              >
-                <RefreshCw className={`w-4 h-4 ${syncingSupabase ? 'animate-spin' : ''}`} />
-                <span>
-                  {syncingSupabase
-                    ? 'Syncing Catalog...'
-                    : `Sync All ${adminTours.length} Tours to Supabase`}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={pullingSupabase}
+                  onClick={() => void handlePullFromSupabase()}
+                  className="min-h-[40px] px-3.5 inline-flex items-center gap-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 text-xs sm:text-sm font-medium text-stone-800 dark:text-stone-200 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${pullingSupabase ? 'animate-spin' : ''}`} />
+                  <span>{pullingSupabase ? 'Pulling...' : 'Pull Live Data'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingSupabase}
+                  onClick={() => void handleSyncToSupabase()}
+                  className="min-h-[40px] px-4 inline-flex items-center gap-2 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-xs sm:text-sm font-semibold disabled:opacity-60"
+                >
+                  <Database className="w-4 h-4" />
+                  <span>
+                    {syncingSupabase
+                      ? 'Syncing Catalog...'
+                      : `Sync All (${adminTours.length} Tours & Bookings)`}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
